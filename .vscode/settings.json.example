@@ -1,0 +1,40 @@
+{
+    "terminal.integrated.defaultProfile.windows": "Command Prompt",
+    "C_Cpp.intelliSenseEngine": "disabled",
+    "idf.extensionActivationMode": "always",
+    "cmake.configureOnOpen": false,
+    "cmake.configureOnEdit": false,
+    "cmake.automaticReconfigure": false,
+    "cmake.autoSelectActiveFolder": false,
+    "cmake.options.advanced": {
+        "build": {
+            "statusBarVisibility": "inherit",
+            "inheritDefault": "hidden"
+        },
+        "launch": {
+            "statusBarVisibility": "inherit",
+            "inheritDefault": "hidden"
+        },
+        "debug": {
+            "statusBarVisibility": "inherit",
+            "inheritDefault": "hidden"
+        }
+    },
+    "idf.openOcdConfigs": ["board/esp32c5-builtin.cfg"],
+    "idf.port": "detect",
+    "idf.customExtraVars": {
+        "IDF_TARGET": "esp32c5"
+    },
+    "clangd.arguments": ["--clang-tidy", "--query-driver=**/riscv32-esp-elf-*"],
+    "editor.formatOnSave": true,
+    "[cpp]": {
+        "editor.defaultFormatter": "llvm-vs-code-extensions.vscode-clangd",
+        "editor.codeActionsOnSave": {
+            "source.fixAll": "explicit"
+        }
+    },
+    "[c]": {
+        "editor.defaultFormatter": "llvm-vs-code-extensions.vscode-clangd",
+        "editor.formatOnSave": true
+    }
+}

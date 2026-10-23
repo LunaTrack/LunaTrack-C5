@@ -1,0 +1,8 @@
+# Flags come from the ESP-IDF build. Generate the database with `idf.py build`
+# (or `idf.py reconfigure`), which writes build/compile_commands.json.
+CompileFlags:
+  CompilationDatabase: build
+  # GCC-only options that clang rejects.
+  Remove: [-mlongcalls, -mtext-section-literals, -fno-shrink-wrap, -fstrict-volatile-bitfields, -fno-tree-switch-conversion, -fno-tree-tail-merge, -mdisable-hardware-atomics, -march=*, -mabi=*, -mtune=*, -fno-malloc-dce, -fzero-init-padding-bits=*]
+Diagnostics:
+  UnusedIncludes: None
