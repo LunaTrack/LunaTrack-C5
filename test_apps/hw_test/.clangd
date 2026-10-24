@@ -1,0 +1,4 @@
+# The hw-test is its own project: take the flags from its build directory
+# (idf.py build in test_apps/hw_test writes build/compile_commands.json).
+CompileFlags:
+  CompilationDatabase: build

@@ -11,12 +11,10 @@
 #include <cstdio>
 #include <cstring>
 
-#if !__has_include("secrets.hpp")
-#error "main/secrets.hpp is missing: copy main/secrets.hpp.example to main/secrets.hpp and fill in the Wi-Fi credentials"
-#endif
+// The component's CMakeLists.txt stops the build when secrets.hpp is missing.
 #include "secrets.hpp"
 
-namespace hw_test {
+namespace c5 {
 
 namespace {
 
@@ -148,4 +146,4 @@ void WifiLink::print_state() const {
                 (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
 }
 
-} // namespace hw_test
+} // namespace c5

@@ -1,5 +1,10 @@
 #include "spi_receiver.hpp"
 
+// The standard headers come first: hal/assert.h (through hal/gpio_ll.h)
+// redefines __noreturn as [[noreturn]], which breaks <atomic> included after it.
+#include <atomic>
+#include <cstdio>
+
 #include <driver/gpio.h>
 #include <driver/spi_slave_hd.h>
 #include <esp_err.h>
@@ -12,12 +17,9 @@
 #include <soc/gpio_struct.h>
 #include <soc/spi_struct.h>
 
-#include <cstdio>
-
 #include "board_pins.hpp"
-#include "udp_forwarder.hpp"
 
-namespace hw_test {
+namespace c5 {
 
 namespace {
 
@@ -115,8 +117,8 @@ void update_ready() {
 
 } // namespace
 
-void SpiReceiver::start(UdpForwarder& forwarder) {
-    this->forwarder = &forwarder;
+void SpiReceiver::start(RecordSink& sink, bool count_cs_edges) {
+    this->sink = &sink;
 
     // READY stays low until receive buffers are posted.
     gpio_config_t ready_config = {};
@@ -155,10 +157,12 @@ void SpiReceiver::start(UdpForwarder& forwarder) {
 
     // Count CS edges through the GPIO interrupt. It only adds an interrupt on the
     // pin's input path; the IO_MUX keeps routing CS to the SPI peripheral.
-    ESP_ERROR_CHECK(gpio_install_isr_service(0));
-    ESP_ERROR_CHECK(gpio_set_intr_type(SPI_CSN, GPIO_INTR_NEGEDGE));
-    ESP_ERROR_CHECK(gpio_isr_handler_add(SPI_CSN, on_cs_falling, nullptr));
-    ESP_ERROR_CHECK(gpio_intr_enable(SPI_CSN));
+    if (count_cs_edges) {
+        ESP_ERROR_CHECK(gpio_install_isr_service(0));
+        ESP_ERROR_CHECK(gpio_set_intr_type(SPI_CSN, GPIO_INTR_NEGEDGE));
+        ESP_ERROR_CHECK(gpio_isr_handler_add(SPI_CSN, on_cs_falling, nullptr));
+        ESP_ERROR_CHECK(gpio_intr_enable(SPI_CSN));
+    }
 
     // Start the error report from a clean state, before the AG32 sends anything.
     std::printf("SPI2 slave after init:\n");
@@ -179,20 +183,7 @@ void SpiReceiver::run() {
         // The receive callback has already counted this buffer out and updated READY.
         const std::uint32_t index = (std::uint32_t) (std::uintptr_t) done->arg;
 
-        if (this->forwarder->streaming() && done->trans_len > 0U) {
-            netbuf* const record = buffers[index];
-
-            // The PC checks the record; here only its length is counted. The
-            // Wi-Fi driver's reference keeps the pbuf alive after the delete, so
-            // the buffer gets a fresh netbuf.
-            this->checker.count(done->trans_len);
-            pbuf_realloc(record->p, (u16_t) done->trans_len);
-            this->forwarder->forward(record);
-            netbuf_delete(record);
-            buffers[index] = allocate_buffer();
-        } else {
-            this->checker.check(done->data, done->trans_len);
-        }
+        if (this->sink->on_record(buffers[index], done->trans_len)) buffers[index] = allocate_buffer();
 
         this->post(index);
     }
@@ -250,4 +241,4 @@ void SpiReceiver::hold_ready(bool held) {
     update_ready();
 }
 
-} // namespace hw_test
+} // namespace c5

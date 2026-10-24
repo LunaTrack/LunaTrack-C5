@@ -8,10 +8,10 @@ per-stream sequence within an epoch and, unless --no-pattern, the hw-test
 payload pattern (payload byte i = i + sequence, modulo 256). Prints a report
 every second. Python standard library only.
 
-    python tools/stage6_receiver.py [--c5 ADDRESS] [--seconds N] [--no-pattern]
+    python test_apps/hw_test/tools/stage6_receiver.py [--c5 ADDRESS] [--seconds N] [--no-pattern]
 
 The record layout is facial_v2_hdl protocol/v2/DATA_RECORD.md; the STREAM
-request is described in main/udp_forwarder.hpp.
+request is described in test_apps/hw_test/main/stream_server.hpp.
 """
 
 import argparse

@@ -2,10 +2,10 @@
 
 #include <cstdint>
 
-namespace hw_test {
+namespace c5 {
 
 // Wi-Fi station on the 5 GHz band only, with the credentials from the
-// git-ignored secrets.hpp. Power save is off so the radio never sleeps between
+// git-ignored secrets.hpp next to this header (copy secrets.hpp.example). Power save is off so the radio never sleeps between
 // records. The link reconnects by itself after a disconnect.
 class WifiLink {
 public:
@@ -23,4 +23,4 @@ public:
     void print_state() const;
 };
 
-} // namespace hw_test
+} // namespace c5

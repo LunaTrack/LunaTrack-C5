@@ -2,13 +2,13 @@
 
 #include <driver/gpio.h>
 
-namespace hw_test {
+namespace c5 {
 
 // ESP32-C5 pins on the facial_v2 main PCB (KiCad netlist of eda/main_pcb.kicad_sch
 // in the facial_v2_hdl repository). The SPI pins are the SPI2 IO_MUX pins.
 //
 // Never drive GPIO0 and GPIO1 (AG32 SWDIO and SWCLK) or GPIO9 (AG32_nRST) here:
-// they belong to the AG32 debug port and stay high-impedance in this firmware.
+// they belong to the AG32 debug port and stay high-impedance in the firmware.
 
 // AG32 FlashSPI1 master to the C5 SPI2 half-duplex QIO slave.
 constexpr gpio_num_t SPI_IO0 = GPIO_NUM_7; // FSPID
@@ -25,4 +25,4 @@ constexpr gpio_num_t READY = GPIO_NUM_8;
 constexpr gpio_num_t CONTROL_RX = GPIO_NUM_23;
 constexpr gpio_num_t CONTROL_TX = GPIO_NUM_24;
 
-} // namespace hw_test
+} // namespace c5

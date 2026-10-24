@@ -1,8 +1,8 @@
 #pragma once
 
-#include <atomic>
-#include <cstddef>
 #include <cstdint>
+
+#include "control_link.hpp"
 
 namespace hw_test {
 
@@ -17,12 +17,7 @@ namespace hw_test {
 // should run (the service latched FAULT, for example after a queue overrun)
 // gets a RESTART_CAPTURE, which starts a new epoch.
 struct ControlCounters {
-    std::uint32_t requests = 0U;
-    std::uint32_t replies = 0U;
-    std::uint32_t timeouts = 0U;
-    std::uint32_t bad_frames = 0U;
     std::uint32_t last_records_sent = 0U;
-    std::uint32_t round_trip_us = 0U;
 
     // Stage 7 capture control.
     bool          capturing = false;
@@ -44,17 +39,15 @@ public:
         return this->totals;
     }
 
-private:
-    // One decoded reply: its type and payload.
-    struct Reply {
-        std::uint8_t  type = 0U;
-        std::uint8_t  payload[8] = {};
-        std::uint16_t payload_bytes = 0U;
-    };
+    // Requests, replies, timeouts and bad frames on the link.
+    const c5::ControlLinkCounters& link_counters() const {
+        return this->link.counters();
+    }
 
-    // Sends one request and waits up to timeout_ms for the reply with the same
-    // transaction ID. Returns false on a timeout or a malformed reply.
-    bool exchange(std::uint8_t type, std::uint32_t timeout_ms, Reply& reply);
+private:
+    // Sends one request without a payload and waits up to timeout_ms for the
+    // reply. Returns false on a timeout or a malformed reply.
+    bool exchange(std::uint8_t type, std::uint32_t timeout_ms, c5::ControlFrame& reply);
 
     // HELLO or STATUS. Returns true for a valid ACK with the 8-byte status, and
     // sets capture_active from it.
@@ -63,11 +56,8 @@ private:
     // START, RESTART or STOP. Returns true when the AG32 confirmed it.
     bool command(std::uint8_t type);
 
-    // Reads one 0x00-terminated frame into encoded. Returns its length, or 0 on timeout.
-    std::size_t read_frame(std::uint8_t* encoded, std::size_t capacity, std::uint32_t timeout_ms);
-
+    c5::ControlLink link {};
     ControlCounters totals {};
-    std::uint16_t   transaction = 1U;
     std::uint32_t   reports = 0U;
 };
 

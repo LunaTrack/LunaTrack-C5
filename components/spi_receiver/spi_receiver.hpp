@@ -1,15 +1,26 @@
 #pragma once
 
-#include <atomic>
+#include <cstddef>
 #include <cstdint>
-
-#include "record_check.hpp"
 
 struct netbuf;
 
-namespace hw_test {
+namespace c5 {
 
-class UdpForwarder;
+// Receives each completed record from SpiReceiver::run(). The record is the
+// payload of a netbuf from netbuf_alloc(), still at its full buffer size, with
+// length bytes received; netbuf_alloc() left room in front for the UDP, IP and
+// link headers, so the record can go to lwIP as it is (UdpForwarder).
+class RecordSink {
+public:
+    // Returns true when the sink took the netbuf (it deletes it, possibly after
+    // trimming and sending it) and the receiver must allocate a fresh one, or
+    // false to have the same buffer posted again. Receiver task only.
+    virtual bool on_record(netbuf* record, std::size_t length) = 0;
+
+protected:
+    ~RecordSink() = default;
+};
 
 // SPI2 half-duplex QIO slave in segment mode. The AG32 writes each record with
 // one WRDMA (0xA3) transaction and closes it with WR_DONE (0x07), which
@@ -18,33 +29,31 @@ class UdpForwarder;
 // receive callback updates READY in the SPI interrupt, so a slow receiver task
 // cannot leave it high.
 //
-// Every receive buffer is the payload of a lwIP netbuf (stage 6). While a PC
-// streams, a completed record goes to the UdpForwarder as it is, with no copy,
-// and a fresh netbuf takes its place; otherwise the record is checked here as
-// in stage 5 and its netbuf is posted again.
+// Every receive buffer is the payload of a lwIP netbuf, so a record can be sent
+// on to the PC without a copy.
 class SpiReceiver {
 public:
     // Configures READY (low), the SPI2 slave and posts every receive buffer.
-    void start(UdpForwarder& forwarder);
+    // count_cs_edges adds a GPIO interrupt on CS for cs_edges(), a bring-up
+    // diagnostic that costs two interrupts per record; it installs the GPIO ISR
+    // service.
+    void start(RecordSink& sink, bool count_cs_edges = false);
 
-    // Receiver task body: waits for records, forwards or checks them and posts
+    // Receiver task body: waits for records, hands them to the sink and posts
     // the buffers again.
     [[noreturn]] void run();
-
-    const RecordCounters& counters() const {
-        return this->checker.counters();
-    }
 
     // Times a completed record left fewer than two buffers with the driver, so
     // the receive callback dropped READY: the receiver task fell behind.
     std::uint32_t ready_low_events() const;
 
-    // READY line test: while held, READY stays low even with buffers posted, so
-    // the AG32 must stop starting records.
+    // While held, READY stays low even with buffers posted, so the AG32 stops
+    // starting records.
     void hold_ready(bool held);
 
     // CS falling edges seen by a GPIO interrupt on the CS pin, independent of the
     // SPI peripheral: one per WRDMA and one per WR_DONE when the AG32 is sending.
+    // Stays 0 unless start() was asked to count them.
     std::uint32_t cs_edges() const;
 
     // Prints the slave's latched view of the last transaction (command, address,
@@ -55,8 +64,7 @@ public:
 private:
     void post(std::uint32_t buffer_index);
 
-    RecordChecker checker {};
-    UdpForwarder* forwarder = nullptr;
+    RecordSink* sink = nullptr;
 };
 
-} // namespace hw_test
+} // namespace c5

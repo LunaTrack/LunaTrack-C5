@@ -81,5 +81,5 @@ Desktop.ini
 .vscode/settings.json
 .vscode/c_cpp_properties.json
 
-# Wi-Fi credentials (copy main/secrets.hpp.example)
-main/secrets.hpp
+# Wi-Fi credentials (copy components/wifi_link/secrets.hpp.example)
+components/wifi_link/secrets.hpp
