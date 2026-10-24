@@ -20,12 +20,15 @@ namespace hw_test {
 // PC streams. The handshake and session control of v2 are not implemented
 // here; a PC asks for the records with the hw-test STREAM request instead:
 //
-//   offset 0  "FV2T" (4 bytes)   4  command: 1 stream (start or keep-alive), 0 stop
-//          5  data port, u16 little-endian, nonzero for command 1
+//   offset 0  "FV2T" (4 bytes)   4  command: 0 stop, 1 stream, 2 stream and capture
+//          5  data port, u16 little-endian, nonzero for commands 1 and 2
 //
-// sent to the C5 control port 47531. The C5 then sends every record as one
-// datagram to the request's source address at the data port, and stops after
-// 5 s without a request or on command 0.
+// sent to the C5 control port 47531, repeated as a keep-alive. The C5 then sends
+// every record as one datagram to the request's source address at the data
+// port, and stops after 5 s without a request or on command 0. Command 1
+// forwards whatever the AG32 sends (stage 6: its synthetic bursts); command 2
+// also has the C5 start the AG32 camera capture and stop it when the stream
+// ends (stage 7).
 struct ForwardCounters {
     std::uint32_t forwarded = 0U;
     std::uint64_t forwarded_bytes = 0U;
@@ -46,6 +49,9 @@ public:
 
     // True while a PC streams.
     bool streaming() const;
+
+    // True while a PC streams with command 2: the AG32 should capture.
+    bool capture_requested() const;
 
     // Sends one record, a netbuf from netbuf_alloc() trimmed to the record. The
     // caller keeps the netbuf and deletes it afterwards; the Wi-Fi driver holds

@@ -38,11 +38,13 @@ constexpr std::uint8_t STREAM_MAGIC[] = { 'F', 'V', '2', 'T' };
 constexpr std::size_t  STREAM_REQUEST_BYTES = 7U;
 constexpr std::uint8_t COMMAND_STOP = 0U;
 constexpr std::uint8_t COMMAND_STREAM = 1U;
+constexpr std::uint8_t COMMAND_CAPTURE = 2U;
 
 // The PC endpoint, written by the control task and read by the receiver task
 // for every record.
 struct Endpoint {
     bool          active = false;
+    bool          capture = false;
     ip_addr_t     address = {};
     std::uint16_t port = 0U;
     std::uint32_t last_request_ms = 0U;
@@ -119,6 +121,12 @@ bool UdpForwarder::streaming() const {
     return read_endpoint().active;
 }
 
+bool UdpForwarder::capture_requested() const {
+    const Endpoint target = read_endpoint();
+
+    return target.active && target.capture;
+}
+
 void UdpForwarder::handle_request(netbuf* request) {
     std::uint8_t bytes[STREAM_REQUEST_BYTES];
 
@@ -141,17 +149,26 @@ void UdpForwarder::handle_request(netbuf* request) {
         return;
     }
 
-    if (command != COMMAND_STREAM || port == 0U) return;
+    if ((command != COMMAND_STREAM && command != COMMAND_CAPTURE) || port == 0U) return;
+
+    const bool capture = command == COMMAND_CAPTURE;
 
     portENTER_CRITICAL(&endpoint_lock);
-    const bool changed = !endpoint.active || !ip_addr_cmp(&address, &endpoint.address) || port != endpoint.port;
+    const bool changed
+        = !endpoint.active || !ip_addr_cmp(&address, &endpoint.address) || port != endpoint.port || capture != endpoint.capture;
     endpoint.active = true;
+    endpoint.capture = capture;
     endpoint.address = address;
     endpoint.port = port;
     endpoint.last_request_ms = now_ms();
     portEXIT_CRITICAL(&endpoint_lock);
 
-    if (changed) std::printf("UDP: streaming records to %s:%u\n", ipaddr_ntoa(&address), (unsigned) port);
+    if (changed) {
+        std::printf("UDP: streaming records to %s:%u%s\n",
+                    ipaddr_ntoa(&address),
+                    (unsigned) port,
+                    capture ? ", with camera capture" : "");
+    }
 }
 
 bool UdpForwarder::forward(netbuf* record) {

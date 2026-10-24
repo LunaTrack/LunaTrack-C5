@@ -1,6 +1,7 @@
 #include "control_client.hpp"
 
 #include <cstdio>
+#include <cstring>
 
 #include <driver/uart.h>
 #include <esp_err.h>
@@ -14,16 +15,27 @@ namespace hw_test {
 
 namespace {
 
-constexpr uart_port_t   CONTROL_UART = UART_NUM_1;
-constexpr int           CONTROL_BAUD = 921600;
-constexpr int           RX_BUFFER_BYTES = 1024;
-constexpr std::uint32_t REQUEST_PERIOD_MS = 500U;
-constexpr std::uint32_t REPLY_TIMEOUT_MS = 100U;
+constexpr uart_port_t CONTROL_UART = UART_NUM_1;
+constexpr int         CONTROL_BAUD = 921600;
+constexpr int         RX_BUFFER_BYTES = 1024;
+
+// The control task wakes every tick to follow the capture request quickly and
+// sends HELLO or STATUS every fifth tick (500 ms). START waits for the cameras to
+// arm, which the AG32 bounds at 500 ms, so capture commands wait longer.
+constexpr std::uint32_t TICK_MS = 100U;
+constexpr std::uint32_t QUERY_TICKS = 5U;
+constexpr std::uint32_t QUERY_TIMEOUT_MS = 100U;
+constexpr std::uint32_t COMMAND_TIMEOUT_MS = 1000U;
+constexpr std::uint32_t COMMAND_BACKOFF_MS = 1000U;
 
 constexpr std::uint8_t CONTROL_VERSION = 1U;
 constexpr std::uint8_t TYPE_HELLO = 0x01U;
 constexpr std::uint8_t TYPE_STATUS = 0x02U;
+constexpr std::uint8_t TYPE_START = 0x04U;
+constexpr std::uint8_t TYPE_STOP = 0x05U;
+constexpr std::uint8_t TYPE_RESTART = 0x06U;
 constexpr std::uint8_t TYPE_ACK = 0x80U;
+constexpr std::uint8_t TYPE_EPOCH_STARTED = 0x82U;
 
 // version, type, transaction (2), payload length (2), payload, CRC-16 (2).
 constexpr std::size_t HEADER_BYTES = 6U;
@@ -125,16 +137,114 @@ void ControlClient::start() {
     ESP_ERROR_CHECK(uart_set_pin(CONTROL_UART, CONTROL_TX, CONTROL_RX, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
 }
 
-void ControlClient::run() {
-    std::uint32_t count = 0U;
+void ControlClient::run(bool (*capture_wanted)()) {
+    std::uint32_t tick = 0U;
 
     while (true) {
-        this->exchange((count++ % 2U) == 0U ? TYPE_HELLO : TYPE_STATUS);
-        vTaskDelay(pdMS_TO_TICKS(REQUEST_PERIOD_MS));
+        vTaskDelay(pdMS_TO_TICKS(TICK_MS));
+        tick++;
+
+        const bool wanted = capture_wanted();
+
+        if (wanted && !this->totals.capturing) {
+            if (this->command(TYPE_START)) {
+                this->totals.capturing = true;
+                this->totals.starts++;
+            } else {
+                // Refused or unanswered: try again after the back-off.
+                this->totals.refused++;
+                vTaskDelay(pdMS_TO_TICKS(COMMAND_BACKOFF_MS));
+            }
+
+            continue;
+        }
+
+        if (!wanted && this->totals.capturing) {
+            // Stop tracking the capture even if the STOP fails: the AG32 stops on
+            // its own when READY stays low, and a later START restarts it cleanly.
+            this->command(TYPE_STOP);
+            this->totals.capturing = false;
+            continue;
+        }
+
+        if (tick % QUERY_TICKS != 0U) continue;
+
+        bool active = false;
+
+        if (!this->query((tick / QUERY_TICKS) % 2U == 0U ? TYPE_HELLO : TYPE_STATUS, active)) continue;
+
+        // The service left RUNNING by itself (FAULT): a RESTART starts a new epoch.
+        if (this->totals.capturing && !active) {
+            std::printf("control: the AG32 capture is inactive, sending RESTART_CAPTURE\n");
+            if (this->command(TYPE_RESTART)) this->totals.restarts++;
+        }
     }
 }
 
-bool ControlClient::exchange(std::uint8_t type) {
+bool ControlClient::query(std::uint8_t type, bool& capture_active) {
+    Reply reply;
+
+    if (!this->exchange(type, QUERY_TIMEOUT_MS, reply)) return false;
+
+    if (reply.type != TYPE_ACK || reply.payload_bytes != STATUS_PAYLOAD_BYTES) {
+        this->totals.bad_frames++;
+        std::printf("control: %s answered with type 0x%02X, %u payload bytes\n",
+                    type == TYPE_HELLO ? "HELLO" : "STATUS",
+                    (unsigned) reply.type,
+                    (unsigned) reply.payload_bytes);
+        return false;
+    }
+
+    this->totals.last_records_sent = read_le32(reply.payload + 2U);
+    capture_active = reply.payload[6] != 0U;
+
+    if (this->reports < REPLY_REPORTS) {
+        this->reports++;
+        std::printf("control: %s ACK, epoch %u, records sent %u, capture active %u, ready %u, round trip %u us\n",
+                    type == TYPE_HELLO ? "HELLO" : "STATUS",
+                    (unsigned) read_le16(reply.payload),
+                    (unsigned) this->totals.last_records_sent,
+                    (unsigned) reply.payload[6],
+                    (unsigned) reply.payload[7],
+                    (unsigned) this->totals.round_trip_us);
+    }
+
+    return true;
+}
+
+bool ControlClient::command(std::uint8_t type) {
+    const char* const name = type == TYPE_START ? "START_CAPTURE" : type == TYPE_STOP ? "STOP_CAPTURE" : "RESTART_CAPTURE";
+
+    // START and RESTART succeed with EPOCH_STARTED once the cameras are armed,
+    // STOP with ACK once the FPGA acknowledged it. The AG32 defers the reply until
+    // then and ignores a retransmission meanwhile, then replays its answer.
+    const std::uint8_t expected = type == TYPE_STOP ? TYPE_ACK : TYPE_EPOCH_STARTED;
+    Reply              reply;
+
+    if (!this->exchange(type, COMMAND_TIMEOUT_MS, reply)) {
+        std::printf("control: %s got no reply\n", name);
+        return false;
+    }
+
+    if (reply.type != expected) {
+        std::printf("control: %s answered with type 0x%02X (NACK 0x81: refused or the capture faulted)\n",
+                    name,
+                    (unsigned) reply.type);
+        return false;
+    }
+
+    if (expected == TYPE_EPOCH_STARTED && reply.payload_bytes >= 2U) this->totals.capture_epoch = read_le16(reply.payload);
+
+    std::printf("control: %s done in %u us%s",
+                name,
+                (unsigned) this->totals.round_trip_us,
+                expected == TYPE_EPOCH_STARTED ? ", epoch " : "\n");
+    if (expected == TYPE_EPOCH_STARTED) std::printf("%u\n", (unsigned) this->totals.capture_epoch);
+
+    return true;
+}
+
+bool ControlClient::exchange(std::uint8_t type, std::uint32_t timeout_ms, Reply& reply) {
     std::uint8_t decoded[FRAME_CAPACITY];
     std::uint8_t encoded[FRAME_CAPACITY + 2U];
 
@@ -164,7 +274,7 @@ bool ControlClient::exchange(std::uint8_t type) {
     uart_write_bytes(CONTROL_UART, encoded, encoded_bytes);
     this->totals.requests++;
 
-    const std::size_t frame_bytes = this->read_frame(encoded, sizeof(encoded));
+    const std::size_t frame_bytes = this->read_frame(encoded, sizeof(encoded), timeout_ms);
 
     if (frame_bytes == 0U) {
         this->totals.timeouts++;
@@ -176,8 +286,8 @@ bool ControlClient::exchange(std::uint8_t type) {
     const bool        sized
         = reply_bytes >= HEADER_BYTES + CRC_BYTES && reply_bytes == HEADER_BYTES + read_le16(decoded + 4) + CRC_BYTES;
     const bool crc_ok = sized && crc16_ccitt(decoded, reply_bytes - CRC_BYTES) == read_le16(decoded + reply_bytes - CRC_BYTES);
-    const bool valid = crc_ok && decoded[0] == CONTROL_VERSION && decoded[1] == TYPE_ACK && read_le16(decoded + 2) == transaction
-                       && read_le16(decoded + 4) == STATUS_PAYLOAD_BYTES;
+    const bool valid = crc_ok && decoded[0] == CONTROL_VERSION && read_le16(decoded + 2) == transaction
+                       && read_le16(decoded + 4) <= sizeof(reply.payload);
 
     if (!valid) {
         this->totals.bad_frames++;
@@ -191,26 +301,17 @@ bool ControlClient::exchange(std::uint8_t type) {
         return false;
     }
 
+    reply.type = decoded[1];
+    reply.payload_bytes = read_le16(decoded + 4);
+    std::memcpy(reply.payload, decoded + HEADER_BYTES, reply.payload_bytes);
+
     this->totals.replies++;
     this->totals.round_trip_us = (std::uint32_t) (esp_timer_get_time() - start_us);
-    this->totals.last_records_sent = read_le32(decoded + HEADER_BYTES + 2U);
-
-    if (this->reports < REPLY_REPORTS) {
-        this->reports++;
-        std::printf("control: %s ACK, epoch %u, records sent %u, capture active %u, ready %u, round trip %u us\n",
-                    type == TYPE_HELLO ? "HELLO" : "STATUS",
-                    (unsigned) read_le16(decoded + HEADER_BYTES),
-                    (unsigned) this->totals.last_records_sent,
-                    (unsigned) decoded[HEADER_BYTES + 6U],
-                    (unsigned) decoded[HEADER_BYTES + 7U],
-                    (unsigned) this->totals.round_trip_us);
-    }
-
     return true;
 }
 
-std::size_t ControlClient::read_frame(std::uint8_t* encoded, std::size_t capacity) {
-    const std::int64_t deadline_us = esp_timer_get_time() + (std::int64_t) REPLY_TIMEOUT_MS * 1000;
+std::size_t ControlClient::read_frame(std::uint8_t* encoded, std::size_t capacity, std::uint32_t timeout_ms) {
+    const std::int64_t deadline_us = esp_timer_get_time() + (std::int64_t) timeout_ms * 1000;
     std::size_t        length = 0U;
 
     while (esp_timer_get_time() < deadline_us) {

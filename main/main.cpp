@@ -38,12 +38,16 @@ void receiver_task(void*) {
     receiver.run();
 }
 
-void control_task(void*) {
-    control.run();
-}
-
 bool wifi_connected() {
     return wifi.connected();
+}
+
+bool capture_wanted() {
+    return forwarder.capture_requested();
+}
+
+void control_task(void*) {
+    control.run(capture_wanted);
 }
 
 void forwarder_task(void*) {
@@ -93,7 +97,7 @@ extern "C" void app_main() {
 
         std::printf(
             "[%5us] CS %5u/s | %4u rec/s %2u.%02u Mbps | ok %u len %u hdr %u crc %u seq %u pat %u | behind %u | READY hold %u/%u "
-            "ok | control ok %u timeout %u bad %u\n",
+            "ok | control ok %u timeout %u bad %u | capture %s epoch %u starts %u restarts %u refused %u\n",
             (unsigned) seconds,
             (unsigned) (cs_edges - previous_cs_edges),
             (unsigned) rate,
@@ -110,7 +114,12 @@ extern "C" void app_main() {
             (unsigned) hold_tests,
             (unsigned) link.replies,
             (unsigned) link.timeouts,
-            (unsigned) link.bad_frames);
+            (unsigned) link.bad_frames,
+            link.capturing ? "on" : "off",
+            (unsigned) link.capture_epoch,
+            (unsigned) link.starts,
+            (unsigned) link.restarts,
+            (unsigned) link.refused);
 
         if (forwarder.streaming() || forward.forwarded != previous_forward.forwarded) {
             const std::uint64_t udp_bits = (forward.forwarded_bytes - previous_forward.forwarded_bytes) * 8U;

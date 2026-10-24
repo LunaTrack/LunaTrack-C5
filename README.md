@@ -42,3 +42,13 @@ implemented yet.
 
 `sdkconfig` is generated from `sdkconfig.defaults`; delete it and rebuild after
 changing the defaults.
+
+### Stage 7: camera capture end to end
+
+A `STREAM` request with command 2 also has the C5 start the AG32 camera
+capture (`START_CAPTURE` over UART1) and stop it when the stream ends; a
+capture that faults gets `RESTART_CAPTURE`. The PC side is
+`crates/hw-test-receiver` in `facial_v2_pc` (branch `feature/hw-test-receiver`),
+which decodes the three camera streams and saves frames as PNG.
+`tools/stage6_receiver.py` keeps using command 1, which forwards the AG32's
+synthetic records without starting a capture.
