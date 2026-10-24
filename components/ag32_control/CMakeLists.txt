@@ -1,0 +1,3 @@
+idf_component_register(SRCS "control_codec.cpp" "control_link.cpp"
+                    INCLUDE_DIRS "."
+                    PRIV_REQUIRES board esp_driver_uart esp_timer)
