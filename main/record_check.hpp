@@ -47,6 +47,10 @@ class RecordChecker {
 public:
     void check(const std::uint8_t* data, std::size_t length);
 
+    // Counts a record that is forwarded to the PC unchecked (the PC checks it),
+    // with only its length checked.
+    void count(std::size_t length);
+
     const RecordCounters& counters() const {
         return this->totals;
     }

@@ -3,15 +3,19 @@
 #include <driver/gpio.h>
 #include <driver/spi_slave_hd.h>
 #include <esp_err.h>
-#include <esp_heap_caps.h>
+#include <esp_memory_utils.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <hal/gpio_ll.h>
+#include <lwip/netbuf.h>
+#include <lwip/pbuf.h>
 #include <soc/gpio_struct.h>
 #include <soc/spi_struct.h>
 
 #include <cstdio>
 
 #include "board_pins.hpp"
+#include "udp_forwarder.hpp"
 
 namespace hw_test {
 
@@ -21,7 +25,8 @@ constexpr spi_host_device_t SPI_HOST = SPI2_HOST;
 
 // Eight word-aligned receive buffers, as the transport contract asks. Each is
 // longer than a record so that extra bytes on the wire show up in the received
-// length instead of being cut off at 1,418.
+// length instead of being cut off at 1,418. The DMA needs the address and the
+// length to be multiples of 4.
 constexpr std::uint32_t BUFFER_COUNT = 8U;
 constexpr std::size_t   BUFFER_BYTES = 1440U;
 constexpr std::uint32_t MIN_POSTED_FOR_READY = 2U;
@@ -32,8 +37,32 @@ constexpr std::uint32_t COMMAND_BITS = 8U;
 constexpr std::uint32_t ADDRESS_BITS = 8U;
 constexpr std::uint32_t DUMMY_BITS = 8U;
 
-std::uint8_t*       buffers[BUFFER_COUNT];
+netbuf*             buffers[BUFFER_COUNT];
 spi_slave_hd_data_t transactions[BUFFER_COUNT];
+
+// A netbuf for one receive buffer. netbuf_alloc() reserves room in front of
+// the payload for the UDP, IP and link headers, so lwIP sends the record in
+// place. With 4-byte lwIP memory alignment the payload lands on a word
+// boundary; checked here because the SPI DMA needs it. While the Wi-Fi driver
+// still holds many records the heap may run short: wait, the buffer stays
+// unposted meanwhile and READY low.
+netbuf* allocate_buffer() {
+    while (true) {
+        netbuf* const buffer = netbuf_new();
+        void* const   payload = buffer != nullptr ? netbuf_alloc(buffer, BUFFER_BYTES) : nullptr;
+
+        if (payload != nullptr) {
+            const bool aligned = (std::uintptr_t) payload % 4U == 0U;
+
+            ESP_ERROR_CHECK(aligned && esp_ptr_dma_capable(payload) ? ESP_OK : ESP_ERR_INVALID_STATE);
+            return buffer;
+        }
+
+        if (buffer != nullptr) netbuf_delete(buffer);
+
+        vTaskDelay(1);
+    }
+}
 
 // Error flags of the slave's DMA interrupt register (bit positions from
 // soc/spi_struct.h): RX FIFO full (0), segment magic (14), buffer address (15)
@@ -86,7 +115,9 @@ void update_ready() {
 
 } // namespace
 
-void SpiReceiver::start() {
+void SpiReceiver::start(UdpForwarder& forwarder) {
+    this->forwarder = &forwarder;
+
     // READY stays low until receive buffers are posted.
     gpio_config_t ready_config = {};
 
@@ -134,8 +165,7 @@ void SpiReceiver::start() {
     this->print_slave_state();
 
     for (std::uint32_t index = 0U; index < BUFFER_COUNT; index++) {
-        buffers[index] = (std::uint8_t*) heap_caps_aligned_alloc(4U, BUFFER_BYTES, MALLOC_CAP_DMA);
-        ESP_ERROR_CHECK(buffers[index] != nullptr ? ESP_OK : ESP_ERR_NO_MEM);
+        buffers[index] = allocate_buffer();
         this->post(index);
     }
 }
@@ -147,8 +177,24 @@ void SpiReceiver::run() {
         ESP_ERROR_CHECK(spi_slave_hd_get_trans_res(SPI_HOST, SPI_SLAVE_CHAN_RX, &done, portMAX_DELAY));
 
         // The receive callback has already counted this buffer out and updated READY.
-        this->checker.check(done->data, done->trans_len);
-        this->post((std::uint32_t) (std::uintptr_t) done->arg);
+        const std::uint32_t index = (std::uint32_t) (std::uintptr_t) done->arg;
+
+        if (this->forwarder->streaming() && done->trans_len > 0U) {
+            netbuf* const record = buffers[index];
+
+            // The PC checks the record; here only its length is counted. The
+            // Wi-Fi driver's reference keeps the pbuf alive after the delete, so
+            // the buffer gets a fresh netbuf.
+            this->checker.count(done->trans_len);
+            pbuf_realloc(record->p, (u16_t) done->trans_len);
+            this->forwarder->forward(record);
+            netbuf_delete(record);
+            buffers[index] = allocate_buffer();
+        } else {
+            this->checker.check(done->data, done->trans_len);
+        }
+
+        this->post(index);
     }
 }
 
@@ -156,7 +202,7 @@ void SpiReceiver::post(std::uint32_t buffer_index) {
     spi_slave_hd_data_t& transaction = transactions[buffer_index];
 
     transaction = {};
-    transaction.data = buffers[buffer_index];
+    transaction.data = static_cast<std::uint8_t*>(buffers[buffer_index]->p->payload);
     transaction.len = BUFFER_BYTES;
     transaction.arg = (void*) (std::uintptr_t) buffer_index;
 

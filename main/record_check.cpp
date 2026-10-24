@@ -125,6 +125,13 @@ void RecordChecker::check(const std::uint8_t* data, std::size_t length) {
     this->totals.valid++;
 }
 
+void RecordChecker::count(std::size_t length) {
+    this->totals.received++;
+    this->totals.bytes += length;
+
+    if (length != RECORD_BYTES) this->totals.bad_length++;
+}
+
 void RecordChecker::dump(const char* reason, const std::uint8_t* data, std::size_t length) {
     if (this->dumps >= MAX_DUMPS) return;
 

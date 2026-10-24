@@ -80,3 +80,6 @@ Desktop.ini
 # Local VS Code state (the ESP-IDF extension writes machine paths here); copy settings.json.example
 .vscode/settings.json
 .vscode/c_cpp_properties.json
+
+# Wi-Fi credentials (copy main/secrets.hpp.example)
+main/secrets.hpp

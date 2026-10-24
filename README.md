@@ -20,3 +20,25 @@ READY GPIO8; UART1 RX GPIO23, TX GPIO24. GPIO0, GPIO1 (AG32 SWD) and GPIO9
 idf.py build
 idf.py -p <port> flash monitor
 ```
+
+### Stage 6: Wi-Fi to the PC
+
+The C5 joins a 5 GHz access point (station, power save off) with the
+credentials in `main/secrets.hpp`, which is git-ignored: copy
+`main/secrets.hpp.example` and fill it in. While no PC streams it broadcasts the
+control v2 `DISCOVERY` every second on UDP port 47530 and checks records itself
+as in stage 5. `tools/stage6_receiver.py` (Python 3, standard library) finds it,
+sends the hw-test `STREAM` request to port 47531 every second and checks every
+record the C5 forwards (length, header, CRC-32, sequence, pattern):
+
+```
+python tools/stage6_receiver.py
+```
+
+Records go from the SPI DMA buffer to the Wi-Fi driver without a copy: each
+receive buffer is a `netbuf_alloc()` payload, sent with `netconn_sendto()`
+(`main/udp_forwarder.hpp`). The v2 handshake and session control are not
+implemented yet.
+
+`sdkconfig` is generated from `sdkconfig.defaults`; delete it and rebuild after
+changing the defaults.
