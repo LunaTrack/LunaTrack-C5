@@ -1,0 +1,154 @@
+# C5 supervisor, fault policy and setup mode
+
+The production C5 firmware runs a supervisor that brings the board up, decides
+when a fault is unrecoverable, and falls back to a setup mode or, as a last
+resort, to a blinking failure indication. The protocols it uses are in the
+facial_v2_hdl repository: `protocol/v2/CONTROL_UDP.md`,
+`protocol/v2/CONFIG_PARAMS.md`, `protocol/uart/CONTROL_UART.md` and
+`docs/FIRMWARE_UPDATE.md`. The plan is `docs/PRODUCTION_FIRMWARE_PLAN.md`
+there.
+
+## Modes
+
+| Mode | Purpose | Network |
+| --- | --- | --- |
+| `BOOT` | Bring up NVS, the AG32 and the cameras | none |
+| `RUN` | Normal operation: discovery, PC sessions, data forwarding | Wi-Fi station |
+| `SETUP` | Configuration and diagnosis by a person | SoftAP with the setup page |
+| `FAILSAFE` | Setup mode could not start | none; status LED blink code |
+
+## Boot sequence
+
+1. **Crash-loop check.** A boot counter in RTC no-init memory, with a magic
+   value, counts boots that did not reach a healthy run. It is incremented at
+   start and cleared after 60 s in `RUN`. At 3 the C5 records the fault
+   *crash loop* and enters `SETUP`. A power-on reset clears RTC memory and
+   therefore the count, so unplugging the board always allows another normal
+   attempt.
+2. **NVS and identity.** Open NVS. If there is no device key, generate one
+   (below) and print it on the USB console. Derive `device_id` from the base
+   MAC.
+3. **AG32 bring-up.** Reset the AG32, send `HELLO`, compare it with the
+   embedded AG32 images and program the AG32 over SWD if needed
+   (`docs/FIRMWARE_UPDATE.md`). Then send `SET_LOG_LEVEL` and the saved
+   capture profile.
+4. **Cameras.** Every camera must report present and configured in `HELLO`
+   and in the replies to the profile. A missing camera is retried by resetting
+   the AG32 up to 3 times. The FPGA capture lifecycle waits for all three
+   cameras, so one bad camera already makes capture impossible.
+5. **Wi-Fi.** Without stored credentials, record *no Wi-Fi credentials* and
+   enter `SETUP`. Otherwise start the station on the configured band.
+6. **RUN.** Once the station has an address, start the control server and
+   discovery.
+
+## Faults
+
+Recoverable faults are handled in `RUN` without leaving it:
+
+| Fault | Handling |
+| --- | --- |
+| A single panic or watchdog reset | Restart; counted by the crash-loop check. |
+| Wi-Fi disconnect | Reconnect in the background; the PC reconnects with `PROBE`. |
+| AG32 capture `FAULT` | Send `RESTART_CAPTURE` if a PC is streaming, otherwise leave it latched until the next `START_CAPTURE`. |
+| AG32 stops answering, or reports a new `boot_id` | Reset it, `HELLO`, resend the profile; send `EVENT` `AG32_REBOOTED`; end an encrypted connection. |
+| PC lost | End the connection and resume discovery. |
+
+Unrecoverable faults record their code and enter `SETUP`. The codes are shared
+with `DEVICE_INFO`:
+
+| Code | Fault | Condition |
+| ---: | --- | --- |
+| 1 | Crash loop | 3 boots in a row without 60 s of healthy `RUN` |
+| 2 | Wi-Fi station failure | No address 120 s after starting with stored credentials, or 3 authentication failures in a row |
+| 3 | AG32 unreachable | No `HELLO` after 3 resets and after programming |
+| 4 | AG32 programming failed | SWD programming failed twice |
+| 5 | Camera fault | A camera still missing or failing its configuration after 3 AG32 resets |
+| 6 | Capture fault loop | 5 AG32 capture faults within 60 s, or `START_CAPTURE` unacknowledged 3 times in a row |
+| 7 | No Wi-Fi credentials | Nothing stored |
+
+The fault record in NVS keeps the last code, its time in uptime and boot
+count, and a running total. NVS is written only when a fault is recorded or
+cleared, not in the recovery loops.
+
+## Setup mode
+
+- **Access point.** SoftAP on 2.4 GHz, so that phones without 5 GHz support
+  can join. SSID `facial-v2-XXXX`, where `XXXX` is the last two `device_id`
+  bytes in hexadecimal. WPA2-PSK with the device key as the passphrase.
+- **Web server.** `esp_http_server` at `192.168.4.1` with a captive-portal
+  DNS that answers every name with that address. The page is a single HTML
+  file, gzip-compressed and embedded in the firmware, talking to a JSON API
+  under `/api/`.
+- **Page sections.**
+  - Status: mode, fault code and description, uptime, boot and fault history,
+    C5 and AG32 versions, bitstream hash, camera status.
+  - Wi-Fi: scan results on both bands, SSID and password, station band, and a
+    test connection that reports success or the failure reason without
+    leaving setup mode.
+  - Device: name; show the device key; generate a new key, which revokes every
+    session and changes the access point password at the next start.
+  - Logs: the C5 and AG32 log ring, refreshed by polling.
+  - Firmware: upload an update image (`docs/FIRMWARE_UPDATE.md`).
+  - Actions: restart in normal mode, factory reset.
+- **Entry.** An unrecoverable fault, no credentials, `DEVICE_ACTION`
+  `ENTER_SETUP` from a PC, or the BOOT button SW3 (GPIO28) held for 3 s while
+  running. The requested mode is kept in RTC memory across the restart into
+  setup mode.
+- **Leaving.** Saving Wi-Fi settings or pressing restart restarts into
+  `BOOT`. If setup mode was entered because of a fault that can be
+  transient (codes 2, 3, 5 and 6 with stored credentials) and no station has
+  joined the access point for 10 min, the C5 restarts and tries normal
+  operation again. For codes 1, 4 and 7 it stays in setup mode.
+- **Security.** Only people who know the device key can join. The page never
+  shows the Wi-Fi password once stored; it shows the device key because the
+  person reading it already used it to join.
+
+## Failsafe
+
+If the SoftAP or the web server fails to start, the C5 enters `FAILSAFE`: it
+shows a red blink code on the status LED, keeps writing its logs to the USB
+console, and stays there until it is reset or powered off. The blink code is
+the fault code (or 8 for "setup mode failed" when no fault code applies):
+that many short red flashes, a 2 s pause, repeating.
+
+## Status LED
+
+D2, an SK6812 on GPIO25 driven through a level shifter, is driven by the RMT
+`led_strip` driver. GPIO25 is a C5 strapping pin, but it only selects the SDIO
+clock edge mode; SDIO is unused, and the pin is an output with a pull-down on
+the data line, so driving it is safe.
+
+| State | Indication |
+| --- | --- |
+| Booting | white, steady |
+| AG32 programming or firmware update | purple, pulsing |
+| Wi-Fi connecting | blue, blinking |
+| Idle, no PC connected | green, dim |
+| PC connected, streaming | green |
+| Setup mode | amber, pulsing |
+| Failsafe | red blink code |
+
+The device settings `STATUS_LED_BRIGHTNESS` and `STATUS_LED_CAPTURE_OFF`
+apply only to the idle and streaming indications. With
+`STATUS_LED_CAPTURE_OFF` set, the LED is dark while capture is `RUNNING`.
+Every other indication uses full brightness and ignores both settings,
+because those states need attention.
+
+## Device key provisioning
+
+The device key authenticates PC pairing and is the setup access point
+password (`protocol/v2/CONTROL_UDP.md`, *Device key*): eight words from the
+EFF large wordlist, each capitalised, concatenated, at most 63 bytes.
+
+- `tools/provision.py` generates the key with the operating system's random
+  generator, optionally takes Wi-Fi credentials, builds an NVS partition image
+  with `nvs_partition_gen.py`, flashes it, and prints the key once so it can
+  go on a label. The key is not stored on the PC.
+- If NVS holds no key, the firmware generates one with the hardware random
+  number generator from the same embedded wordlist and prints it on the USB
+  console.
+- The setup page can generate a new key.
+
+`components/wifi_link/secrets.hpp` no longer holds credentials for the
+production firmware. It stays git-ignored and may be used only as an input
+to the provisioning tool during development.

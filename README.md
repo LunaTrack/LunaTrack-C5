@@ -15,6 +15,12 @@ receive-buffer ownership and UDP forwarding.
 | `components/wifi_link` | 5 GHz Wi-Fi station |
 | `components/ag32_control` | AG32 control v1 on UART1: COBS / CRC-16 codec and the request/reply link |
 | `test_apps/hw_test` | Board bring-up hw-test (stages 5 to 7), its own ESP-IDF project |
+| `docs/SUPERVISOR.md` | Production specification: boot sequence, fault policy, setup mode, status LED, device key provisioning |
+
+The production protocols are specified in the facial_v2_hdl repository:
+`protocol/v2/CONTROL_UDP.md` (PC control), `protocol/v2/CONFIG_PARAMS.md`,
+`protocol/uart/CONTROL_UART.md` (AG32 link) and `docs/FIRMWARE_UPDATE.md`; the
+plan is `docs/PRODUCTION_FIRMWARE_PLAN.md` there.
 
 Both apps take the Wi-Fi credentials from `components/wifi_link/secrets.hpp`,
 which is git-ignored: copy `components/wifi_link/secrets.hpp.example` next to it
