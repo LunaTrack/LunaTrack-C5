@@ -1,0 +1,98 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace c5 {
+
+// Device settings of the CONFIGURE_DEVICE domain (facial_v2_hdl
+// protocol/v2/CONFIG_PARAMS.md), with their factory defaults. DEVICE_NAME is
+// empty for the default, facial-v2-XXXX from the device_id.
+struct DeviceSettings {
+    std::uint8_t data_encryption = 1U;
+    std::uint8_t log_forward = 0U;
+    std::uint8_t log_level_c5 = 2U;
+    std::uint8_t log_level_ag32 = 2U;
+    std::uint8_t discovery_enable = 1U;
+    std::int8_t  wifi_tx_power_dbm = 20;
+    std::uint8_t wifi_band = 0U;
+    std::uint8_t status_led_brightness = 32U;
+    std::uint8_t status_led_capture_off = 0U;
+    std::uint8_t debug_enable = 0U;
+    char         device_name[33] = {};
+};
+
+constexpr std::size_t SESSION_ID_BYTES = 8U;
+constexpr std::size_t MAX_SESSIONS = 8U;
+
+// One issued pairing session. use is a counter that grows with every handshake,
+// so the smallest is the least recently used.
+struct StoredSession {
+    std::uint8_t  id[SESSION_ID_BYTES] = {};
+    std::uint32_t use = 0U;
+};
+
+// The fault record shared with DEVICE_INFO and the setup page (docs/SUPERVISOR.md).
+struct FaultRecord {
+    std::uint8_t  last_code = 0U;
+    std::uint16_t total = 0U;
+    std::uint32_t uptime_s = 0U;
+};
+
+// One saved capture parameter, pushed to the AG32 after each of its boots.
+struct CaptureEntry {
+    std::uint8_t param = 0U;
+    std::uint8_t target = 0U;
+    std::int32_t value = 0;
+};
+
+// Every capture parameter of the global target and three cameras fits.
+constexpr std::size_t MAX_CAPTURE_ENTRIES = 128U;
+
+constexpr std::size_t WIFI_SSID_MAX_BYTES = 32U;
+constexpr std::size_t WIFI_PASSWORD_MAX_BYTES = 64U;
+constexpr std::size_t DEVICE_KEY_MAX_BYTES = 63U;
+
+// Persistent configuration in the NVS namespace "fv2". The C5 owns all
+// settings; the AG32 has none. Values are written only by explicit saves
+// (SAVE, a new session, a recorded fault), never by the volatile SET path, so
+// tuning does not wear the flash. Thread-safe: NVS serialises access itself.
+class ConfigStore {
+public:
+    // Initialises the NVS partition, erasing it when its layout is from another
+    // IDF version, and opens the namespace. Must succeed before anything else.
+    void open();
+
+    // The Wi-Fi station credentials, false when none are stored.
+    bool load_wifi(char (&ssid)[WIFI_SSID_MAX_BYTES + 1U], char (&password)[WIFI_PASSWORD_MAX_BYTES + 1U]);
+    void save_wifi(const char* ssid, const char* password);
+
+    // The device key, false when none is stored.
+    bool load_device_key(char (&key)[DEVICE_KEY_MAX_BYTES + 1U]);
+    void save_device_key(const char* key);
+
+    // Factory defaults when nothing is stored or the stored layout is older.
+    DeviceSettings load_device();
+    void           save_device(const DeviceSettings& settings);
+
+    // Returns the number of sessions copied into sessions.
+    std::size_t load_sessions(StoredSession (&sessions)[MAX_SESSIONS]);
+    void        save_sessions(const StoredSession* sessions, std::size_t count);
+
+    // Returns the number of saved capture entries, 0 for the factory profile.
+    std::size_t load_capture(CaptureEntry (&entries)[MAX_CAPTURE_ENTRIES]);
+    void        save_capture(const CaptureEntry* entries, std::size_t count);
+    void        erase_capture();
+
+    FaultRecord load_fault();
+    void        save_fault(const FaultRecord& record);
+
+    // Erases the Wi-Fi credentials, sessions, settings, capture profile and
+    // fault record. The device key stays.
+    void factory_reset();
+
+private:
+    std::uint32_t handle = 0U;
+};
+
+} // namespace c5

@@ -2,12 +2,27 @@
 # this file: delete sdkconfig and rebuild after changing anything here.
 CONFIG_IDF_TARGET="esp32c5"
 
+# 4 MB flash with two OTA slots; a new image runs on probation until the
+# supervisor marks it valid after a healthy run.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
 # Optimize for speed: the record path runs about 4,000 records per second.
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 
 # 1 ms ticks, so a send that waits for a Wi-Fi TX buffer retries after 1 ms.
 CONFIG_FREERTOS_HZ=1000
+
+# app_main runs the supervisor loop and the boot work (NVS, self-tests) on this
+# stack; the default 3584 bytes leave little room for the report.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144
+
+# The AG32 link and console UARTs keep their interrupt handlers in IRAM, so a
+# flash write (NVS) cannot delay a received control frame.
+CONFIG_UART_ISR_IN_IRAM=y
 
 # Console on UART0 and USB Serial/JTAG.
 CONFIG_ESP_CONSOLE_UART_DEFAULT=y
@@ -31,7 +46,8 @@ CONFIG_ESP_WIFI_RX_IRAM_OPT=y
 # internal RAM runs short.
 CONFIG_ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP=n
 
-# The credentials come from secrets.hpp; never copy them into NVS.
+# The firmware keeps the credentials in its own NVS namespace; the driver must
+# not store a second copy.
 CONFIG_ESP_WIFI_NVS_ENABLED=n
 
 # netconn calls take the lwIP core lock instead of a message round trip to the

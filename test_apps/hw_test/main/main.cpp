@@ -94,7 +94,16 @@ extern "C" void app_main() {
     std::printf("CRC-32 self-test: 0x%08X (expect 0xCBF43926)\n",
                 (unsigned) hw_test::crc32_final(hw_test::crc32_update(hw_test::CRC32_INITIAL, check, sizeof(check))));
 
-    wifi.start();
+    // The hw-test has no NVS provisioning: the credentials come from the
+    // development seed, on 5 GHz at 20 dBm (the WifiSettings defaults).
+    c5::WifiSettings settings;
+
+    if (!c5::dev_seed_wifi(settings)) {
+        std::printf("No Wi-Fi credentials: copy components/wifi_link/secrets.hpp.example to secrets.hpp and fill it in\n");
+        while (true) vTaskDelay(portMAX_DELAY);
+    }
+
+    wifi.start(settings);
     forwarder.start();
     server.start(forwarder, control);
     receiver.start(router, true);

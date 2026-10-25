@@ -120,10 +120,10 @@ the data line, so driving it is safe.
 
 | State | Indication |
 | --- | --- |
-| Booting | white, steady |
+| Booting | blue, steady |
 | AG32 programming or firmware update | purple, pulsing |
 | Wi-Fi connecting | blue, blinking |
-| Idle, no PC connected | green, dim |
+| Idle, no PC connected | green, breathing from dark to full brightness and back every 5 s |
 | PC connected, streaming | green |
 | Setup mode | amber, pulsing |
 | Failsafe | red blink code |
