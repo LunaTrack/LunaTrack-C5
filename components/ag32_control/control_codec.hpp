@@ -5,12 +5,14 @@
 
 namespace c5 {
 
-// AG32 control v1 frames on UART1 (facial_v2_hdl docs/AG32_ESP32C5_TRANSPORT.md,
-// "COBS UART control messages"). Decoded, a frame is
-//   0 version 1   1 type   2 transaction (u16)   4 payload length N (u16)
+// AG32 control v2 frames on UART1 (facial_v2_hdl protocol/uart/CONTROL_UART.md).
+// Decoded, a frame is
+//   0 version 2   1 type   2 transaction (u16)   4 payload length N (u16)
 //   6 payload     6+N CRC-16/CCITT-FALSE of bytes 0 to 5+N (u16)
 // all little-endian, then COBS-encoded and terminated with 0x00 on the wire.
-constexpr std::uint8_t CONTROL_VERSION = 1U;
+// Every reply payload starts with the request type; LOG and EVENT come
+// unsolicited with transaction 0.
+constexpr std::uint8_t CONTROL_VERSION = 2U;
 
 // Request types (C5 to AG32).
 constexpr std::uint8_t CONTROL_HELLO = 0x01U;
@@ -19,19 +21,28 @@ constexpr std::uint8_t CONTROL_CONFIGURE_CAPTURE = 0x03U;
 constexpr std::uint8_t CONTROL_START_CAPTURE = 0x04U;
 constexpr std::uint8_t CONTROL_STOP_CAPTURE = 0x05U;
 constexpr std::uint8_t CONTROL_RESTART_CAPTURE = 0x06U;
+constexpr std::uint8_t CONTROL_SET_LOG_LEVEL = 0x10U;
 
 // Reply types (AG32 to C5).
 constexpr std::uint8_t CONTROL_ACK = 0x80U;
 constexpr std::uint8_t CONTROL_NACK = 0x81U;
 constexpr std::uint8_t CONTROL_EPOCH_STARTED = 0x82U;
 
+// Unsolicited frames (AG32 to C5), transaction 0.
+constexpr std::uint8_t CONTROL_LOG = 0x83U;
+constexpr std::uint8_t CONTROL_EVENT = 0x84U;
+constexpr std::uint8_t CONTROL_EVENT_BOOTED = 1U;
+constexpr std::uint8_t CONTROL_EVENT_CAPTURE_STATE = 2U;
+constexpr std::uint8_t CONTROL_EVENT_CAPTURE_FAULT = 3U;
+constexpr std::uint8_t CONTROL_EVENT_CAMERA_FAULT = 4U;
+
 // The AG32's ControlChannel limits (transport_types.hpp): payload bytes, and
 // encoded bytes without the 0x00 terminator.
-constexpr std::size_t CONTROL_MAX_PAYLOAD_BYTES = 48U;
+constexpr std::size_t CONTROL_MAX_PAYLOAD_BYTES = 240U;
 constexpr std::size_t CONTROL_HEADER_BYTES = 6U;
 constexpr std::size_t CONTROL_CRC_BYTES = 2U;
 constexpr std::size_t CONTROL_DECODED_MAX_BYTES = CONTROL_HEADER_BYTES + CONTROL_MAX_PAYLOAD_BYTES + CONTROL_CRC_BYTES;
-constexpr std::size_t CONTROL_ENCODED_MAX_BYTES = 72U;
+constexpr std::size_t CONTROL_ENCODED_MAX_BYTES = CONTROL_DECODED_MAX_BYTES + 1U;
 
 struct ControlFrame {
     std::uint8_t  type = 0U;

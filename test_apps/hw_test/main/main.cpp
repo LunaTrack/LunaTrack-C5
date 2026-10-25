@@ -96,7 +96,7 @@ extern "C" void app_main() {
 
     wifi.start();
     forwarder.start();
-    server.start(forwarder);
+    server.start(forwarder, control);
     receiver.start(router, true);
     control.start();
     std::printf("SPI2 slave HD QIO ready, READY high; UART1 control at 921600; Wi-Fi 5 GHz station started\n");

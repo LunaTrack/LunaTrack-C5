@@ -1,15 +1,19 @@
 #pragma once
 
+#include <freertos/FreeRTOS.h>
+
+#include <cstddef>
 #include <cstdint>
 
 #include "control_link.hpp"
 
 namespace hw_test {
 
-// Control link to the AG32 on UART1 (facial_v2_hdl docs/AG32_ESP32C5_TRANSPORT.md,
-// "COBS UART control messages"). The C5 is the requester: it sends HELLO and
-// STATUS alternately, and the AG32's production ControlChannel answers each with
-// ACK and its 8-byte status (epoch, records sent, capture active, ready).
+// Control link to the AG32 on UART1 (facial_v2_hdl protocol/uart/CONTROL_UART.md,
+// UART control v2). The C5 is the requester: it sends HELLO and STATUS
+// alternately and prints the AG32's LOG and EVENT frames as they arrive.
+// CONFIGURE_CAPTURE requests from the PC (request_configure()) are forwarded one
+// at a time.
 //
 // Stage 7: while a PC asks for camera data, the client sends START_CAPTURE and
 // the AG32 transport service sends the real camera chunks; when the PC stops,
@@ -44,6 +48,19 @@ public:
         return this->link.counters();
     }
 
+    // Called from the control task with the AG32's reply, or nullptr when it did
+    // not answer.
+    using ConfigureDone = void (*)(const c5::ControlFrame* reply, void* context);
+
+    // Queues one CONFIGURE_CAPTURE payload (op, count, entries) for the AG32.
+    // Returns false while another one is pending. Any task.
+    bool request_configure(const std::uint8_t* payload, std::size_t bytes, ConfigureDone done, void* context);
+
+    // True while a CONFIGURE_CAPTURE request is queued or running.
+    bool configure_busy() const {
+        return this->configure_pending;
+    }
+
 private:
     // Sends one request without a payload and waits up to timeout_ms for the
     // reply. Returns false on a timeout or a malformed reply.
@@ -56,7 +73,18 @@ private:
     // START, RESTART or STOP. Returns true when the AG32 confirmed it.
     bool command(std::uint8_t type);
 
+    // Runs a queued CONFIGURE_CAPTURE, if any.
+    void run_configure();
+
     c5::ControlLink link {};
+
+    // The queued CONFIGURE_CAPTURE request, written by request_configure().
+    portMUX_TYPE    configure_lock = portMUX_INITIALIZER_UNLOCKED;
+    volatile bool   configure_pending = false;
+    std::size_t     configure_bytes = 0U;
+    std::uint8_t    configure_payload[c5::CONTROL_MAX_PAYLOAD_BYTES] = {};
+    ConfigureDone   configure_done = nullptr;
+    void*           configure_context = nullptr;
     ControlCounters totals {};
     std::uint32_t   reports = 0U;
 };

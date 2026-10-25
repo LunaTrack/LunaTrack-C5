@@ -25,6 +25,9 @@ constexpr std::size_t  STREAM_REQUEST_BYTES = 7U;
 constexpr std::uint8_t COMMAND_STOP = 0U;
 constexpr std::uint8_t COMMAND_STREAM = 1U;
 constexpr std::uint8_t COMMAND_CAPTURE = 2U;
+constexpr std::uint8_t COMMAND_CONFIGURE = 3U;
+constexpr std::uint8_t CONFIGURE_REPLY = 0x83U;
+constexpr std::size_t  CONFIGURE_HEADER_BYTES = 5U;
 
 // The streaming PC, written by the control task and read by the report and
 // capture control tasks.
@@ -53,8 +56,9 @@ Stream read_stream() {
 
 } // namespace
 
-void StreamServer::start(c5::UdpForwarder& forwarder) {
+void StreamServer::start(c5::UdpForwarder& forwarder, ControlClient& control_client) {
     this->forwarder = &forwarder;
+    this->control_client = &control_client;
     this->control = netconn_new(NETCONN_UDP);
     ESP_ERROR_CHECK(this->control != nullptr ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(netconn_bind(this->control, IP4_ADDR_ANY, c5::CONTROL_PORT) == ERR_OK ? ESP_OK : ESP_FAIL);
@@ -118,8 +122,61 @@ void StreamServer::stop() {
     this->forwarder->clear_destination();
 }
 
+void StreamServer::handle_configure(netbuf* request) {
+    std::uint8_t      bytes[CONFIGURE_HEADER_BYTES + c5::CONTROL_MAX_PAYLOAD_BYTES];
+    const std::size_t length = netbuf_len(request);
+
+    if (length < CONFIGURE_HEADER_BYTES || length > sizeof(bytes) || netbuf_copy(request, bytes, length) != length) return;
+    if (!IP_IS_V4(netbuf_fromaddr(request))) return;
+
+    // One request at a time; a PC that asks again while one runs gets no answer.
+    // Only this task queues requests, so the address of the running one is not
+    // overwritten between the check and the queueing.
+    if (this->control_client->configure_busy()) {
+        std::printf("UDP: CONFIGURE request dropped, another one is pending\n");
+        return;
+    }
+    this->configure_address = *netbuf_fromaddr(request);
+    this->configure_port = netbuf_fromport(request);
+    this->control_client->request_configure(bytes + CONFIGURE_HEADER_BYTES,
+                                            length - CONFIGURE_HEADER_BYTES,
+                                            send_configure_reply,
+                                            this);
+}
+
+void StreamServer::send_configure_reply(const c5::ControlFrame* reply, void* context) {
+    auto* const  server = static_cast<StreamServer*>(context);
+    std::uint8_t bytes[7U + c5::CONTROL_MAX_PAYLOAD_BYTES];
+    std::size_t  length = 0U;
+
+    std::memcpy(bytes, STREAM_MAGIC, sizeof(STREAM_MAGIC));
+    bytes[4] = CONFIGURE_REPLY;
+    bytes[5] = reply != nullptr ? 0U : 1U;
+    bytes[6] = reply != nullptr ? reply->type : 0U;
+    length = 7U;
+    if (reply != nullptr) {
+        std::memcpy(bytes + 7U, reply->payload, reply->payload_bytes);
+        length += reply->payload_bytes;
+    }
+
+    netbuf* datagram = netbuf_new();
+    if (datagram == nullptr) return;
+    if (netbuf_ref(datagram, bytes, (u16_t) length) == ERR_OK) {
+        netconn_sendto(server->control, datagram, &server->configure_address, server->configure_port);
+    }
+    netbuf_delete(datagram);
+}
+
 void StreamServer::handle_request(netbuf* request) {
     std::uint8_t bytes[STREAM_REQUEST_BYTES];
+
+    // The configure hook has its own length.
+    std::uint8_t head[CONFIGURE_HEADER_BYTES];
+    if (netbuf_copy(request, head, sizeof(head)) == sizeof(head) && std::memcmp(head, STREAM_MAGIC, sizeof(STREAM_MAGIC)) == 0
+        && head[4] == COMMAND_CONFIGURE) {
+        this->handle_configure(request);
+        return;
+    }
 
     if (netbuf_len(request) != STREAM_REQUEST_BYTES || netbuf_copy(request, bytes, sizeof(bytes)) != sizeof(bytes)) return;
     if (std::memcmp(bytes, STREAM_MAGIC, sizeof(STREAM_MAGIC)) != 0 || !IP_IS_V4(netbuf_fromaddr(request))) return;
