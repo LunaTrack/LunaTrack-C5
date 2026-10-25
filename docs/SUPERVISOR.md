@@ -103,6 +103,56 @@ cleared, not in the recovery loops.
   shows the Wi-Fi password once stored; it shows the device key because the
   person reading it already used it to join.
 
+## Setup page API
+
+The HTTP server answers on port 80 at `192.168.4.1`. Every response carries
+`Cache-Control: no-store`. JSON responses use `Content-Type:
+application/json`; strings are UTF-8 with `"`, `\` and control characters
+escaped. POST bodies are `application/x-www-form-urlencoded` (no JSON
+parser on the device), at most 512 bytes; a larger or malformed body gets
+`400` with `{"error":"..."}`. Errors that are the request's fault answer
+`400`, device failures `500`, both with an `error` text.
+
+| Method and path | Request | Response |
+| --- | --- | --- |
+| `GET /` | | The page, `text/html`, `Content-Encoding: gzip` |
+| `GET /api/status` | | See below |
+| `GET /api/scan` | | `{"networks":[{"ssid","rssi","channel","band":"2.4"\|"5","auth":"open"\|"wep"\|"wpa"\|"wpa2"\|"wpa3"\|"other"}]}`, at most 24, strongest first; blocks for the scan |
+| `POST /api/wifi` | `ssid`, `password`, `band` (0 5 GHz, 1 2.4 GHz, 2 both), `keep_password` (1: keep the stored password, allowed only when `ssid` equals the stored SSID) | `{"ok":true}`, then the C5 saves and restarts into `BOOT` |
+| `POST /api/wifi/test` | `ssid`, `password`, `keep_password` as above | `{"ok":true}`, or `409` while a test runs |
+| `GET /api/wifi/test` | | `{"state":"idle"\|"running"\|"connected"\|"failed","reason":N,"address":"a.b.c.d","channel":N}` |
+| `POST /api/device` | `name` (1–32 bytes, printable ASCII; empty restores the default) | `{"ok":true,"name":"..."}` |
+| `GET /api/key` | | `{"key":"..."}` |
+| `POST /api/key` | `confirm=regenerate` | `{"key":"..."}`: the new key, saved; every session is revoked; the access point keeps the old password until the next start |
+| `GET /api/logs?cursor=N` | `cursor` from the previous `next`, absent for the oldest line kept | `{"next":N,"skipped":N,"lines":[{"seq","t":ms,"src":"C5"\|"AG32","level":0-3,"text"}]}`, at most 32 lines |
+| `POST /api/restart` | | `{"ok":true}`, then the restart into `BOOT` |
+| `POST /api/factory_reset` | `confirm=reset` | `{"ok":true}`, then the reset (the device key stays) and the restart |
+| any other `GET` | | `302` to `http://192.168.4.1/`, so phones open the page as a captive portal |
+
+`GET /api/status`:
+
+```json
+{
+  "mode": "setup",
+  "fault": { "code": 2, "total": 5, "uptime_s": 121 },
+  "uptime_s": 340,
+  "boots": 0,
+  "reset_reason": 3,
+  "timeout_s": 412,
+  "c5_version": "0.1.0+gcd1a83e",
+  "ag32": { "ready": true, "version": "...", "bitstream": "0123456789abcdef",
+            "cameras": [ { "status": 3, "chip_id": 155 }, ... ] },
+  "device_name": "facial-v2-1a2b",
+  "ap_ssid": "facial-v2-1a2b",
+  "wifi": { "stored": true, "ssid": "home", "band": 0 },
+  "stations": 1
+}
+```
+
+`fault.code` 0 means setup mode was requested (SW3 or `ENTER_SETUP`).
+`timeout_s` 0 means setup mode does not time out. The stored Wi-Fi password
+is never returned.
+
 ## Failsafe
 
 If the SoftAP or the web server fails to start, the C5 enters `FAILSAFE`: it

@@ -117,9 +117,9 @@ public:
     virtual void connection_ended() = 0;
 
     // Called after the ACK went out. FACTORY_RESET erases the settings and
-    // restarts. ENTER_SETUP returns false while setup mode does not exist yet,
-    // and the server answers UNSUPPORTED instead of ACK (it asks first with
-    // supports_setup()).
+    // restarts; ENTER_SETUP restarts into setup mode. The server asks
+    // supports_setup() before the ACK and answers UNSUPPORTED when it is false,
+    // for a backend without a setup mode.
     virtual bool supports_setup() = 0;
     virtual void enter_setup() = 0;
     virtual void factory_reset() = 0;

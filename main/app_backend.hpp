@@ -32,7 +32,7 @@ void apply_c5_log_level(std::uint8_t level);
 // device_id bytes, but device_id is the base MAC followed by two zero bytes
 // (components/udp_forwarder/discovery.cpp), so XXXX is taken from MAC bytes 4
 // and 5, the last two bytes that differ between boards. The setup access
-// point SSID (M4) must use the same rule.
+// point SSID uses the same rule.
 void default_device_name(char (&name)[DEVICE_NAME_MAX_BYTES + 1U]);
 
 // The application behind the control server: the device settings of
@@ -51,10 +51,10 @@ public:
                c5::ControlServer&        server);
 
     // Runs the actions that must follow a reply: the ENCRYPTION_POLICY event,
-    // the WIFI_BAND reconnect and the restart after FACTORY_RESET. Called by
-    // the supervisor every 100 ms. Every such action is queued by the server
-    // task before it sends the reply, and send_event() only posts to the server
-    // queue, so the event always leaves after the ACK.
+    // the WIFI_BAND reconnect and the restarts after FACTORY_RESET and
+    // ENTER_SETUP. Called by the supervisor every 100 ms. Every such action is
+    // queued by the server task before it sends the reply, and send_event()
+    // only posts to the server queue, so the event always leaves after the ACK.
     void poll();
 
     // The fault record for DEVICE_INFO, kept current by the supervisor.
@@ -127,14 +127,16 @@ private:
     char name[DEVICE_NAME_MAX_BYTES + 1U] = {};
 
     // Deferred actions, under mutex.
-    bool          policy_pending = false;
-    std::uint8_t  policy_previous = 0U;
-    std::uint8_t  policy_next = 0U;
-    bool          band_pending = false;
-    std::uint8_t  band_next = 0U;
-    std::int64_t  band_at_us = 0;
-    bool          restart_pending = false;
-    std::int64_t  restart_at_us = 0;
+    bool         policy_pending = false;
+    std::uint8_t policy_previous = 0U;
+    std::uint8_t policy_next = 0U;
+    bool         band_pending = false;
+    std::uint8_t band_next = 0U;
+    std::int64_t band_at_us = 0;
+    bool         restart_pending = false;
+    std::int64_t restart_at_us = 0;
+    bool         setup_pending = false;
+    std::int64_t setup_at_us = 0;
 };
 
 } // namespace app

@@ -74,6 +74,11 @@ constexpr std::uint8_t CAMERA_FAULTED = 0x04U;
 
 constexpr std::uint8_t FAULT_AG32_UNREACHABLE = 3U;
 constexpr std::uint8_t FAULT_CAMERA = 5U;
+constexpr std::uint8_t FAULT_CAPTURE_LOOP = 6U;
+
+// START_CAPTURE (or the RESTART that replaces it) timing out this many times
+// in a row is a capture fault loop too.
+constexpr std::uint32_t START_TIMEOUTS_LIMIT = 3U;
 
 bool camera_healthy(std::uint8_t status) {
     return (status & (CAMERA_PRESENT | CAMERA_CONFIGURED)) == (CAMERA_PRESENT | CAMERA_CONFIGURED)
@@ -535,6 +540,12 @@ void Ag32Manager::execute(const Command& command) {
     }
 
     if (command.request_type == c5::PC_START_CAPTURE || command.request_type == c5::PC_RESTART_CAPTURE) {
+        this->start_timeouts = started ? 0U : reason == c5::REASON_TIMEOUT ? this->start_timeouts + 1U : this->start_timeouts;
+        if (this->start_timeouts >= START_TIMEOUTS_LIMIT) {
+            ESP_LOGE(TAG, "START_CAPTURE unacknowledged %u times in a row", (unsigned) this->start_timeouts);
+            if (this->record_fault != nullptr) this->record_fault(FAULT_CAPTURE_LOOP);
+        }
+
         if (started) {
             result.kind = c5::CommandResult::EPOCH_STARTED;
             result.epoch = epoch;
@@ -903,11 +914,10 @@ void Ag32Manager::capture_fault_seen(std::uint16_t faulted_epoch) {
     this->fault_index++;
 
     // The oldest of the last five faults is the next slot to be overwritten.
-    if (this->fault_index >= window && now_s - this->fault_times_s[this->fault_index % window] < FAULT_WINDOW_S)
-        ESP_LOGE(TAG,
-                 "%u capture faults within %u s (the fault 6 escalation follows with setup mode)",
-                 (unsigned) window,
-                 (unsigned) FAULT_WINDOW_S);
+    if (this->fault_index >= window && now_s - this->fault_times_s[this->fault_index % window] < FAULT_WINDOW_S) {
+        ESP_LOGE(TAG, "%u capture faults within %u s", (unsigned) window, (unsigned) FAULT_WINDOW_S);
+        if (this->record_fault != nullptr) this->record_fault(FAULT_CAPTURE_LOOP);
+    }
 
     this->restart_capture();
 }

@@ -1,0 +1,876 @@
+#include "setup_portal.hpp"
+
+#include <esp_http_server.h>
+#include <esp_log.h>
+#include <esp_timer.h>
+#include <esp_wifi_types.h>
+#include <sdkconfig.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <new>
+
+#include "captive_dns.hpp"
+#include "config_store.hpp"
+#include "device_key.hpp"
+#include "log_ring.hpp"
+#include "wifi_link.hpp"
+
+extern const std::uint8_t page_start[] asm("_binary_index_html_gz_start");
+extern const std::uint8_t page_end[] asm("_binary_index_html_gz_end");
+
+namespace c5 {
+
+namespace {
+
+constexpr char TAG[] = "setup";
+
+constexpr char PORTAL_URL[] = "http://192.168.4.1/";
+
+constexpr std::size_t BODY_MAX_BYTES = 512U;
+constexpr int         BODY_RECV_RETRIES = 3;
+
+// An encoded field value is at most three bytes per decoded byte of the
+// longest field (a 64-character password).
+constexpr std::size_t ENCODED_FIELD_BYTES = 3U * 64U + 1U;
+
+constexpr std::size_t SCAN_MAX = 24U;
+constexpr std::size_t LOG_LINES_MAX = 32U;
+
+// log_ring keeps 48 lines; a reader without a cursor starts at the oldest.
+constexpr std::uint32_t RING_LINES = 48U;
+
+// 3 sockets are the server's own and one is the DNS socket.
+constexpr std::uint16_t HTTP_MAX_SOCKETS = (std::uint16_t) std::min<int>(7, CONFIG_LWIP_MAX_SOCKETS - 4);
+
+struct Portal {
+    ConfigStore*  store = nullptr;
+    WifiLink*     wifi = nullptr;
+    SetupBackend* backend = nullptr;
+
+    char ssid[WIFI_SSID_MAX_BYTES + 1U] = {};
+    char key[DEVICE_KEY_MAX_BYTES + 1U] = {};
+
+    std::atomic<std::int64_t> last_station_us { 0 };
+};
+
+Portal portal;
+
+void wipe(void* data, std::size_t length) {
+    volatile std::uint8_t* bytes = (volatile std::uint8_t*) data;
+
+    while (length-- > 0U) *bytes++ = 0U;
+}
+
+// Wipes a buffer that held a password or key on every way out of a handler.
+struct Wiper {
+    void*       data;
+    std::size_t length;
+
+    Wiper(void* data_, std::size_t length_) : data(data_), length(length_) {}
+    ~Wiper() {
+        wipe(this->data, this->length);
+    }
+
+    Wiper(const Wiper&) = delete;
+    Wiper& operator=(const Wiper&) = delete;
+};
+
+// A bounded JSON writer: a failed append only sets overflow, and the buffer
+// stays NUL-terminated.
+struct Json {
+    char*       buffer;
+    std::size_t capacity;
+    std::size_t length = 0U;
+    bool        overflow = false;
+
+    Json(char* buffer_, std::size_t capacity_) : buffer(buffer_), capacity(capacity_) {
+        this->buffer[0] = '\0';
+    }
+
+    void append_raw(const char* text, std::size_t count) {
+        if (this->overflow || this->length + count >= this->capacity) {
+            this->overflow = true;
+            return;
+        }
+
+        std::memcpy(this->buffer + this->length, text, count);
+        this->length += count;
+        this->buffer[this->length] = '\0';
+    }
+
+    void append_raw(const char* text) {
+        this->append_raw(text, std::strlen(text));
+    }
+
+    void append_string(const char* text, std::size_t count) {
+        this->append_raw("\"", 1U);
+
+        for (std::size_t index = 0U; index < count; index++) {
+            const std::uint8_t byte = (std::uint8_t) text[index];
+
+            if (byte == '"' || byte == '\\') {
+                const char pair[2] = { '\\', (char) byte };
+
+                this->append_raw(pair, 2U);
+            } else if (byte < 0x20U) {
+                char escaped[7];
+
+                std::snprintf(escaped, sizeof escaped, "\\u%04x", (unsigned) byte);
+                this->append_raw(escaped, 6U);
+            } else {
+                this->append_raw(text + index, 1U);
+            }
+        }
+
+        this->append_raw("\"", 1U);
+    }
+
+    void append_string(const char* text) {
+        this->append_string(text, std::strlen(text));
+    }
+
+    void append_uint(std::uint32_t value) {
+        char      text[12];
+        const int count = std::snprintf(text, sizeof text, "%" PRIu32, value);
+
+        this->append_raw(text, (std::size_t) count);
+    }
+
+    void append_int(std::int32_t value) {
+        char      text[13];
+        const int count = std::snprintf(text, sizeof text, "%" PRId32, value);
+
+        this->append_raw(text, (std::size_t) count);
+    }
+
+    void append_bool(bool value) {
+        this->append_raw(value ? "true" : "false");
+    }
+};
+
+// Every response, including errors and redirects, must not be cached: the
+// captive-portal check and the status poll need fresh answers.
+void begin_response(httpd_req_t* request, const char* status, const char* type) {
+    if (status != nullptr) httpd_resp_set_status(request, status);
+
+    httpd_resp_set_type(request, type);
+    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+}
+
+esp_err_t send_json(httpd_req_t* request, const char* status, const Json& json) {
+    if (json.overflow) {
+        begin_response(request, "500 Internal Server Error", "application/json");
+        httpd_resp_send(request, "{\"error\":\"response too large\"}", HTTPD_RESP_USE_STRLEN);
+        return ESP_OK;
+    }
+
+    begin_response(request, status, "application/json");
+    httpd_resp_send(request, json.buffer, (ssize_t) json.length);
+    return ESP_OK;
+}
+
+esp_err_t send_error(httpd_req_t* request, const char* status, const char* text) {
+    char buffer[96];
+    Json json(buffer, sizeof buffer);
+
+    json.append_raw("{\"error\":");
+    json.append_string(text);
+    json.append_raw("}");
+
+    return send_json(request, status, json);
+}
+
+esp_err_t send_bad_request(httpd_req_t* request, const char* text) {
+    return send_error(request, "400 Bad Request", text);
+}
+
+esp_err_t send_ok(httpd_req_t* request) {
+    begin_response(request, nullptr, "application/json");
+    httpd_resp_send(request, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
+    return ESP_OK;
+}
+
+// Reads the whole form body. On failure the error reply is already sent.
+bool read_body(httpd_req_t* request, char (&body)[BODY_MAX_BYTES + 1U]) {
+    body[0] = '\0';
+
+    if (request->content_len > BODY_MAX_BYTES) {
+        send_bad_request(request, "body too large");
+        return false;
+    }
+
+    std::size_t received = 0U;
+    int         retries = 0;
+
+    while (received < request->content_len) {
+        const int count = httpd_req_recv(request, body + received, request->content_len - received);
+
+        if (count == HTTPD_SOCK_ERR_TIMEOUT && ++retries <= BODY_RECV_RETRIES) continue;
+
+        if (count <= 0) {
+            send_bad_request(request, "malformed body");
+            return false;
+        }
+
+        received += (std::size_t) count;
+    }
+
+    body[received] = '\0';
+    return true;
+}
+
+int hex_value(char digit) {
+    if (digit >= '0' && digit <= '9') return digit - '0';
+    if (digit >= 'a' && digit <= 'f') return digit - 'a' + 10;
+    if (digit >= 'A' && digit <= 'F') return digit - 'A' + 10;
+
+    return -1;
+}
+
+enum class Field : std::uint8_t {
+    ABSENT,
+    OK,
+    INVALID, // bad escape, an encoded NUL, or longer than the destination
+};
+
+// httpd_query_key_value does not decode, so %XX and '+' are handled here.
+// out holds the decoded value and its NUL; length is the decoded byte count.
+Field get_field(const char* body, const char* name, char* out, std::size_t out_size, std::size_t& length) {
+    char  encoded[ENCODED_FIELD_BYTES];
+    Wiper wiper(encoded, sizeof encoded);
+
+    length = 0U;
+    out[0] = '\0';
+
+    const esp_err_t found = httpd_query_key_value(body, name, encoded, sizeof encoded);
+
+    if (found == ESP_ERR_NOT_FOUND) return Field::ABSENT;
+    if (found != ESP_OK) return Field::INVALID;
+
+    std::size_t count = 0U;
+
+    for (const char* cursor = encoded; *cursor != '\0'; cursor++) {
+        char decoded = *cursor;
+
+        if (decoded == '+') {
+            decoded = ' ';
+        } else if (decoded == '%') {
+            const int high = cursor[1] != '\0' ? hex_value(cursor[1]) : -1;
+            const int low = (high >= 0 && cursor[2] != '\0') ? hex_value(cursor[2]) : -1;
+
+            if (low < 0) return Field::INVALID;
+
+            decoded = (char) ((high << 4) | low);
+            cursor += 2;
+        }
+
+        if (decoded == '\0' || count + 1U >= out_size) {
+            wipe(out, out_size);
+            return Field::INVALID;
+        }
+
+        out[count++] = decoded;
+    }
+
+    out[count] = '\0';
+    length = count;
+    return Field::OK;
+}
+
+bool is_confirmed(const char* body, const char* word) {
+    char        value[16];
+    std::size_t length = 0U;
+
+    return get_field(body, "confirm", value, sizeof value, length) == Field::OK && std::strcmp(value, word) == 0;
+}
+
+// WPA2 passphrase of 8 to 63 characters, or the 64 hex digit PSK; empty is an
+// open network.
+bool password_valid(const char* password, std::size_t length) {
+    if (length == 0U) return true;
+    if (length >= 8U && length <= 63U) return true;
+    if (length != 64U) return false;
+
+    for (std::size_t index = 0U; index < length; index++) {
+        if (hex_value(password[index]) < 0) return false;
+    }
+
+    return true;
+}
+
+// Fills the SSID and password of settings from the form. Returns an error text,
+// or nullptr. keep_password reuses the stored password of the same SSID.
+const char* read_credentials(const char* body, ConfigStore& store, WifiSettings& settings) {
+    std::size_t length = 0U;
+
+    const Field ssid = get_field(body, "ssid", settings.ssid, sizeof settings.ssid, length);
+
+    if (ssid == Field::ABSENT) return "missing ssid";
+    if (ssid != Field::OK || length == 0U) return "invalid ssid";
+
+    char        keep[4];
+    std::size_t keep_length = 0U;
+
+    if (get_field(body, "keep_password", keep, sizeof keep, keep_length) == Field::OK && std::strcmp(keep, "1") == 0) {
+        char  stored_ssid[WIFI_SSID_MAX_BYTES + 1U];
+        char  stored_password[WIFI_PASSWORD_MAX_BYTES + 1U];
+        Wiper wiper(stored_password, sizeof stored_password);
+
+        if (!store.load_wifi(stored_ssid, stored_password) || std::strcmp(stored_ssid, settings.ssid) != 0) {
+            return "no stored password for this network";
+        }
+
+        std::memcpy(settings.password, stored_password, sizeof settings.password);
+        return nullptr;
+    }
+
+    const Field password = get_field(body, "password", settings.password, sizeof settings.password, length);
+
+    if (password == Field::INVALID || !password_valid(settings.password, length)) return "invalid password";
+
+    return nullptr;
+}
+
+bool read_band(const char* body, std::uint8_t& band) {
+    char        value[4];
+    std::size_t length = 0U;
+
+    if (get_field(body, "band", value, sizeof value, length) != Field::OK) return false;
+    if (length != 1U || value[0] < '0' || value[0] > '2') return false;
+
+    band = (std::uint8_t) (value[0] - '0');
+    return true;
+}
+
+const char* auth_name(std::uint8_t auth) {
+    switch ((wifi_auth_mode_t) auth) {
+    case WIFI_AUTH_OPEN:
+        return "open";
+    case WIFI_AUTH_WEP:
+        return "wep";
+    case WIFI_AUTH_WPA_PSK:
+        return "wpa";
+    case WIFI_AUTH_WPA2_PSK:
+    case WIFI_AUTH_WPA_WPA2_PSK:
+    case WIFI_AUTH_WPA2_ENTERPRISE:
+        return "wpa2";
+    case WIFI_AUTH_WPA3_PSK:
+    case WIFI_AUTH_WPA2_WPA3_PSK:
+    case WIFI_AUTH_WPA3_ENTERPRISE:
+    case WIFI_AUTH_WPA2_WPA3_ENTERPRISE:
+    case WIFI_AUTH_WPA3_ENT_192:
+        return "wpa3";
+    default:
+        return "other";
+    }
+}
+
+const char* test_state_name(TestState state) {
+    switch (state) {
+    case TestState::RUNNING:
+        return "running";
+    case TestState::CONNECTED:
+        return "connected";
+    case TestState::FAILED:
+        return "failed";
+    default:
+        return "idle";
+    }
+}
+
+// The device name in effect: the stored one, or the access point's SSID, which
+// follows the same facial-v2-XXXX rule as the default.
+const char* effective_name(const DeviceSettings& device) {
+    return device.device_name[0] != '\0' ? device.device_name : portal.ssid;
+}
+
+esp_err_t handle_page(httpd_req_t* request) {
+    begin_response(request, nullptr, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(request, "Content-Encoding", "gzip");
+    httpd_resp_send(request, (const char*) page_start, (ssize_t) (page_end - page_start));
+    return ESP_OK;
+}
+
+esp_err_t handle_status(httpd_req_t* request) {
+    SetupStatus status;
+
+    portal.backend->status(status);
+
+    const DeviceSettings device = portal.store->load_device();
+
+    char  ssid[WIFI_SSID_MAX_BYTES + 1U];
+    char  password[WIFI_PASSWORD_MAX_BYTES + 1U];
+    Wiper wiper(password, sizeof password);
+
+    const bool stored = portal.store->load_wifi(ssid, password);
+
+    if (!stored) ssid[0] = '\0';
+
+    char buffer[1536];
+    Json json(buffer, sizeof buffer);
+
+    json.append_raw("{\"mode\":\"setup\",\"fault\":{\"code\":");
+    json.append_uint(status.fault_code);
+    json.append_raw(",\"total\":");
+    json.append_uint(status.fault_total);
+    json.append_raw(",\"uptime_s\":");
+    json.append_uint(status.fault_uptime_s);
+    json.append_raw("},\"uptime_s\":");
+    json.append_uint((std::uint32_t) (esp_timer_get_time() / 1000000));
+    json.append_raw(",\"boots\":");
+    json.append_uint(status.boots);
+    json.append_raw(",\"reset_reason\":");
+    json.append_int(status.reset_reason);
+    json.append_raw(",\"timeout_s\":");
+    json.append_uint(status.timeout_s);
+    json.append_raw(",\"c5_version\":");
+    json.append_string(status.c5_version);
+
+    json.append_raw(",\"ag32\":{\"ready\":");
+    json.append_bool(status.ag32_ready);
+    json.append_raw(",\"version\":");
+    json.append_string(status.ag32_version);
+    json.append_raw(",\"bitstream\":\"");
+
+    for (const std::uint8_t byte : status.bitstream) {
+        char hex[3];
+
+        std::snprintf(hex, sizeof hex, "%02x", (unsigned) byte);
+        json.append_raw(hex, 2U);
+    }
+
+    json.append_raw("\",\"cameras\":[");
+
+    for (std::size_t camera = 0U; camera < 3U; camera++) {
+        if (camera > 0U) json.append_raw(",");
+
+        json.append_raw("{\"status\":");
+        json.append_uint(status.camera_status[camera]);
+        json.append_raw(",\"chip_id\":");
+        json.append_uint(status.camera_chip_id[camera]);
+        json.append_raw("}");
+    }
+
+    json.append_raw("]},\"device_name\":");
+    json.append_string(effective_name(device));
+    json.append_raw(",\"ap_ssid\":");
+    json.append_string(portal.ssid);
+    json.append_raw(",\"wifi\":{\"stored\":");
+    json.append_bool(stored);
+    json.append_raw(",\"ssid\":");
+    json.append_string(ssid);
+    json.append_raw(",\"band\":");
+    json.append_uint(device.wifi_band);
+    json.append_raw("},\"stations\":");
+    json.append_uint(portal.wifi->access_point_stations());
+    json.append_raw("}");
+
+    return send_json(request, nullptr, json);
+}
+
+esp_err_t handle_scan_get(httpd_req_t* request) {
+    ScanRecord* const records = new (std::nothrow) ScanRecord[SCAN_MAX];
+
+    if (records == nullptr) return send_error(request, "500 Internal Server Error", "out of memory");
+
+    const int count = portal.wifi->scan(records, SCAN_MAX);
+
+    if (count < 0) {
+        delete[] records;
+        return send_error(request, "500 Internal Server Error", "scan failed");
+    }
+
+    begin_response(request, nullptr, "application/json");
+    httpd_resp_send_chunk(request, "{\"networks\":[", HTTPD_RESP_USE_STRLEN);
+
+    bool sent = true;
+
+    for (int index = 0; index < count && sent; index++) {
+        const ScanRecord& record = records[index];
+
+        char buffer[256];
+        Json json(buffer, sizeof buffer);
+
+        if (index > 0) json.append_raw(",");
+
+        json.append_raw("{\"ssid\":");
+        json.append_string(record.ssid);
+        json.append_raw(",\"rssi\":");
+        json.append_int(record.rssi);
+        json.append_raw(",\"channel\":");
+        json.append_uint(record.channel);
+        json.append_raw(",\"band\":");
+        json.append_raw(record.five_ghz ? "\"5\"" : "\"2.4\"");
+        json.append_raw(",\"auth\":\"");
+        json.append_raw(auth_name(record.auth));
+        json.append_raw("\"}");
+
+        if (!json.overflow) sent = httpd_resp_send_chunk(request, json.buffer, (ssize_t) json.length) == ESP_OK;
+    }
+
+    delete[] records;
+
+    if (sent) {
+        httpd_resp_send_chunk(request, "]}", HTTPD_RESP_USE_STRLEN);
+        httpd_resp_send_chunk(request, nullptr, 0);
+    }
+
+    return ESP_OK;
+}
+
+esp_err_t handle_wifi_post(httpd_req_t* request) {
+    char  body[BODY_MAX_BYTES + 1U];
+    Wiper body_wiper(body, sizeof body);
+
+    if (!read_body(request, body)) return ESP_OK;
+
+    WifiSettings settings;
+    Wiper        password_wiper(settings.password, sizeof settings.password);
+
+    const char* const problem = read_credentials(body, *portal.store, settings);
+
+    if (problem != nullptr) return send_bad_request(request, problem);
+
+    std::uint8_t band = 0U;
+
+    if (!read_band(body, band)) return send_bad_request(request, "invalid band");
+
+    portal.store->save_wifi(settings.ssid, settings.password);
+
+    DeviceSettings device = portal.store->load_device();
+
+    device.wifi_band = band;
+    portal.store->save_device(device);
+
+    ESP_LOGI(TAG, "Wi-Fi settings saved (SSID %s, band %u)", settings.ssid, (unsigned) band);
+
+    send_ok(request);
+    portal.backend->restart();
+    return ESP_OK;
+}
+
+esp_err_t handle_wifi_test_post(httpd_req_t* request) {
+    char  body[BODY_MAX_BYTES + 1U];
+    Wiper body_wiper(body, sizeof body);
+
+    if (!read_body(request, body)) return ESP_OK;
+
+    WifiSettings settings;
+    Wiper        password_wiper(settings.password, sizeof settings.password);
+
+    const char* const problem = read_credentials(body, *portal.store, settings);
+
+    if (problem != nullptr) return send_bad_request(request, problem);
+
+    // The test always allows both bands; the band setting applies in RUN.
+    settings.band = WifiBand::BOTH;
+
+    if (!portal.wifi->begin_test(settings)) return send_error(request, "409 Conflict", "a test is running");
+
+    return send_ok(request);
+}
+
+esp_err_t handle_wifi_test_get(httpd_req_t* request) {
+    const TestResult result = portal.wifi->test_result();
+
+    // The address is in network byte order: the first octet is the low byte.
+    char address[16];
+
+    std::snprintf(address,
+                  sizeof address,
+                  "%u.%u.%u.%u",
+                  (unsigned) (result.address & 0xFFU),
+                  (unsigned) ((result.address >> 8) & 0xFFU),
+                  (unsigned) ((result.address >> 16) & 0xFFU),
+                  (unsigned) ((result.address >> 24) & 0xFFU));
+
+    char buffer[128];
+    Json json(buffer, sizeof buffer);
+
+    json.append_raw("{\"state\":\"");
+    json.append_raw(test_state_name(result.state));
+    json.append_raw("\",\"reason\":");
+    json.append_uint(result.reason);
+    json.append_raw(",\"address\":");
+    json.append_string(address);
+    json.append_raw(",\"channel\":");
+    json.append_uint(result.channel);
+    json.append_raw("}");
+
+    return send_json(request, nullptr, json);
+}
+
+esp_err_t handle_device_post(httpd_req_t* request) {
+    char body[BODY_MAX_BYTES + 1U];
+
+    if (!read_body(request, body)) return ESP_OK;
+
+    DeviceSettings device = portal.store->load_device();
+
+    std::size_t length = 0U;
+
+    const Field field = get_field(body, "name", device.device_name, sizeof device.device_name, length);
+
+    if (field == Field::ABSENT) return send_bad_request(request, "missing name");
+    if (field != Field::OK) return send_bad_request(request, "invalid name");
+
+    for (std::size_t index = 0U; index < length; index++) {
+        const std::uint8_t byte = (std::uint8_t) device.device_name[index];
+
+        if (byte < 0x20U || byte > 0x7EU) return send_bad_request(request, "invalid name");
+    }
+
+    portal.store->save_device(device);
+
+    ESP_LOGI(TAG, "device name set to \"%s\"", effective_name(device));
+
+    char buffer[128];
+    Json json(buffer, sizeof buffer);
+
+    json.append_raw("{\"ok\":true,\"name\":");
+    json.append_string(effective_name(device));
+    json.append_raw("}");
+
+    return send_json(request, nullptr, json);
+}
+
+esp_err_t send_key(httpd_req_t* request, const char* key) {
+    char  buffer[96];
+    Wiper wiper(buffer, sizeof buffer);
+    Json  json(buffer, sizeof buffer);
+
+    json.append_raw("{\"key\":");
+    json.append_string(key);
+    json.append_raw("}");
+
+    return send_json(request, nullptr, json);
+}
+
+esp_err_t handle_key_get(httpd_req_t* request) {
+    char  key[DEVICE_KEY_MAX_BYTES + 1U];
+    Wiper wiper(key, sizeof key);
+
+    // Without a stored key the access point runs on the key given to start(),
+    // which may be a development seed.
+    if (!portal.store->load_device_key(key)) std::memcpy(key, portal.key, sizeof key);
+
+    return send_key(request, key);
+}
+
+esp_err_t handle_key_post(httpd_req_t* request) {
+    char body[BODY_MAX_BYTES + 1U];
+
+    if (!read_body(request, body)) return ESP_OK;
+    if (!is_confirmed(body, "regenerate")) return send_bad_request(request, "confirmation required");
+
+    char  key[DEVICE_KEY_MAX_BYTES + 1U];
+    Wiper wiper(key, sizeof key);
+
+    device_key::generate(key);
+    portal.store->save_device_key(key);
+    portal.store->save_sessions(nullptr, 0U);
+
+    ESP_LOGI(TAG, "device key regenerated, every session revoked");
+
+    return send_key(request, key);
+}
+
+esp_err_t handle_logs_get(httpd_req_t* request) {
+    std::uint32_t cursor = 0U;
+    bool          has_cursor = false;
+
+    char query[64];
+
+    if (httpd_req_get_url_query_str(request, query, sizeof query) == ESP_OK) {
+        char value[16];
+
+        if (httpd_query_key_value(query, "cursor", value, sizeof value) == ESP_OK) {
+            char*               end = nullptr;
+            const unsigned long parsed = std::strtoul(value, &end, 10);
+
+            if (value[0] == '\0' || *end != '\0') return send_bad_request(request, "invalid cursor");
+
+            cursor = (std::uint32_t) parsed;
+            has_cursor = true;
+        }
+    }
+
+    // The oldest line kept, which is not a loss for a reader that asked for it.
+    if (!has_cursor) {
+        const std::uint32_t head = log_ring::head();
+
+        cursor = head > RING_LINES ? head - RING_LINES : 0U;
+    }
+
+    begin_response(request, nullptr, "application/json");
+    httpd_resp_send_chunk(request, "{\"lines\":[", HTTPD_RESP_USE_STRLEN);
+
+    std::uint32_t skipped = 0U;
+    bool          sent = true;
+    bool          first = true;
+
+    // Each line is sent as it is read, so next and skipped, which are known only
+    // at the end, come last; a JSON object has no order.
+    for (std::size_t count = 0U; count < LOG_LINES_MAX && sent; count++) {
+        log_ring::Line line;
+        std::uint32_t  line_skipped = 0U;
+
+        if (!log_ring::read(cursor, line, line_skipped)) break;
+
+        if (has_cursor || !first) skipped += line_skipped;
+
+        char buffer[1400];
+        Json json(buffer, sizeof buffer);
+
+        if (!first) json.append_raw(",");
+
+        first = false;
+
+        json.append_raw("{\"seq\":");
+        json.append_uint(line.sequence);
+        json.append_raw(",\"t\":");
+        json.append_uint(line.uptime_ms);
+        json.append_raw(",\"src\":");
+        json.append_raw(line.source == log_ring::SOURCE_AG32 ? "\"AG32\"" : "\"C5\"");
+        json.append_raw(",\"level\":");
+        json.append_uint(line.level);
+        json.append_raw(",\"text\":");
+        json.append_string(line.text, line.length);
+        json.append_raw("}");
+
+        if (!json.overflow) sent = httpd_resp_send_chunk(request, json.buffer, (ssize_t) json.length) == ESP_OK;
+    }
+
+    if (sent) {
+        char buffer[64];
+        Json json(buffer, sizeof buffer);
+
+        json.append_raw("],\"next\":");
+        json.append_uint(cursor);
+        json.append_raw(",\"skipped\":");
+        json.append_uint(skipped);
+        json.append_raw("}");
+
+        httpd_resp_send_chunk(request, json.buffer, (ssize_t) json.length);
+        httpd_resp_send_chunk(request, nullptr, 0);
+    }
+
+    return ESP_OK;
+}
+
+esp_err_t handle_restart_post(httpd_req_t* request) {
+    send_ok(request);
+    portal.backend->restart();
+    return ESP_OK;
+}
+
+esp_err_t handle_factory_reset_post(httpd_req_t* request) {
+    char body[BODY_MAX_BYTES + 1U];
+
+    if (!read_body(request, body)) return ESP_OK;
+    if (!is_confirmed(body, "reset")) return send_bad_request(request, "confirmation required");
+
+    send_ok(request);
+
+    ESP_LOGW(TAG, "factory reset on request");
+
+    portal.store->factory_reset();
+    portal.backend->restart();
+    return ESP_OK;
+}
+
+// Phones probe a known URL and open the portal when it does not answer as
+// expected, so every unknown path redirects to the page.
+esp_err_t handle_not_found(httpd_req_t* request, httpd_err_code_t) {
+    begin_response(request, "302 Found", "text/plain");
+    httpd_resp_set_hdr(request, "Location", PORTAL_URL);
+    httpd_resp_send(request, nullptr, 0);
+
+    // An unread body of another method would corrupt the next request.
+    return request->method == HTTP_GET ? ESP_OK : ESP_FAIL;
+}
+
+const httpd_uri_t ROUTES[] = {
+    { "/", HTTP_GET, handle_page, nullptr },
+    { "/api/status", HTTP_GET, handle_status, nullptr },
+    { "/api/scan", HTTP_GET, handle_scan_get, nullptr },
+    { "/api/wifi", HTTP_POST, handle_wifi_post, nullptr },
+    { "/api/wifi/test", HTTP_POST, handle_wifi_test_post, nullptr },
+    { "/api/wifi/test", HTTP_GET, handle_wifi_test_get, nullptr },
+    { "/api/device", HTTP_POST, handle_device_post, nullptr },
+    { "/api/key", HTTP_GET, handle_key_get, nullptr },
+    { "/api/key", HTTP_POST, handle_key_post, nullptr },
+    { "/api/logs", HTTP_GET, handle_logs_get, nullptr },
+    { "/api/restart", HTTP_POST, handle_restart_post, nullptr },
+    { "/api/factory_reset", HTTP_POST, handle_factory_reset_post, nullptr },
+};
+
+} // namespace
+
+bool SetupPortal::start(ConfigStore& store, WifiLink& wifi, SetupBackend& backend, const char* ssid, const char* key) {
+    portal.store = &store;
+    portal.wifi = &wifi;
+    portal.backend = &backend;
+
+    std::strncpy(portal.ssid, ssid, sizeof portal.ssid - 1U);
+    std::strncpy(portal.key, key, sizeof portal.key - 1U);
+
+    portal.last_station_us.store(esp_timer_get_time());
+
+    const int started = wifi.start_access_point(ssid, key);
+
+    if (started != 0) {
+        ESP_LOGE(TAG, "access point failed: %d", started);
+        return false;
+    }
+
+    if (!captive_dns_start()) return false;
+
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+
+    config.server_port = 80U;
+    config.stack_size = 8192U;
+    config.max_uri_handlers = 16U;
+    config.max_open_sockets = HTTP_MAX_SOCKETS;
+    config.lru_purge_enable = true;
+
+    httpd_handle_t server = nullptr;
+
+    const esp_err_t result = httpd_start(&server, &config);
+
+    if (result != ESP_OK) {
+        ESP_LOGE(TAG, "web server failed: %s", esp_err_to_name(result));
+        return false;
+    }
+
+    for (const httpd_uri_t& route : ROUTES) {
+        const esp_err_t registered = httpd_register_uri_handler(server, &route);
+
+        if (registered != ESP_OK) {
+            ESP_LOGE(TAG, "route %s failed: %s", route.uri, esp_err_to_name(registered));
+            return false;
+        }
+    }
+
+    httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, handle_not_found);
+
+    ESP_LOGI(TAG, "setup portal on %s", PORTAL_URL);
+    return true;
+}
+
+// Main polls this every 100 ms, which keeps the stored time current without a
+// timer of its own.
+std::int64_t SetupPortal::last_station_us() const {
+    if (portal.wifi != nullptr && portal.wifi->access_point_stations() > 0U) {
+        portal.last_station_us.store(esp_timer_get_time());
+    }
+
+    return portal.last_station_us.load();
+}
+
+} // namespace c5

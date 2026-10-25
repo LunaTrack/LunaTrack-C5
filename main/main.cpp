@@ -1,3 +1,4 @@
+#include <bootloader_random.h>
 #include <driver/gpio.h>
 #include <esp_app_desc.h>
 #include <esp_attr.h>
@@ -11,8 +12,10 @@
 #include <lwip/netbuf.h>
 #include <lwip/pbuf.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 #include "ag32_manager.hpp"
@@ -20,19 +23,23 @@
 #include "board_pins.hpp"
 #include "config_store.hpp"
 #include "control_server.hpp"
+#include "device_key.hpp"
 #include "log_ring.hpp"
+#include "setup_portal.hpp"
 #include "spi_receiver.hpp"
 #include "status_led.hpp"
+#include "supervisor.hpp"
 #include "udp_forwarder.hpp"
 #include "wifi_link.hpp"
 
-// facial_v2 C5 production firmware, the RUN path of docs/SUPERVISOR.md: brings
-// up the AG32 (Ag32Manager), joins the Wi-Fi station, serves PC control v2
+// facial_v2 C5 production firmware (docs/SUPERVISOR.md). In RUN it brings up
+// the AG32 (Ag32Manager), joins the Wi-Fi station, serves PC control v2
 // (facial_v2_hdl protocol/v2/CONTROL_UDP.md) through ControlServer and
 // AppBackend, and forwards every AG32 record from SPI2 to the connected PC.
-// app_main stays as the supervisor: status LED, crash-loop counter, rollback
-// confirmation, the periodic report and the BOOT button. Setup mode and the
-// fault escalations into it are milestone M4.
+// In SETUP it serves the setup page on its own access point (SetupPortal);
+// if that fails, FAILSAFE blinks the cause. app_main stays as the
+// supervisor: the mode decision, status LED, crash-loop counter, fault
+// escalation, rollback confirmation, the periodic report and the BOOT button.
 
 namespace {
 
@@ -47,16 +54,26 @@ constexpr UBaseType_t   RECEIVER_PRIORITY = 10U;
 constexpr UBaseType_t   SERVER_PRIORITY = 6U;
 
 constexpr std::uint32_t TICK_MS = 100U;
-constexpr std::uint32_t REPORT_TICKS = 100U;    // 10 s
-constexpr std::uint32_t WIFI_REPORT_TICKS = 300U; // 30 s
+constexpr std::uint32_t REPORT_TICKS = 100U;       // 10 s
+constexpr std::uint32_t WIFI_REPORT_TICKS = 300U;  // 30 s
+constexpr std::uint32_t SETUP_REPORT_TICKS = 300U; // 30 s
 constexpr std::int64_t  HEALTHY_RUN_US = 60LL * 1000 * 1000;
 constexpr std::int64_t  BUTTON_HOLD_US = 3LL * 1000 * 1000;
+constexpr std::int64_t  STATION_TIMEOUT_US = 120LL * 1000 * 1000;
+constexpr std::int64_t  SETUP_TIMEOUT_US = 10LL * 60 * 1000 * 1000;
+constexpr std::int64_t  SETUP_RESTART_DELAY_US = 500 * 1000;
+constexpr std::uint32_t AUTH_FAILURES_LIMIT = 3U;
 
 constexpr std::uint32_t MIN_FLASH_BYTES = 4U * 1024U * 1024U;
 
-// Supervisor fault codes (docs/SUPERVISOR.md).
-constexpr std::uint8_t FAULT_CRASH_LOOP = 1U;
-constexpr std::uint8_t FAULT_NO_CREDENTIALS = 7U;
+// Supervisor fault codes (docs/SUPERVISOR.md); 8 is only a blink code.
+constexpr std::uint8_t  FAULT_CRASH_LOOP = 1U;
+constexpr std::uint8_t  FAULT_STATION = 2U;
+constexpr std::uint8_t  FAULT_AG32_UNREACHABLE = 3U;
+constexpr std::uint8_t  FAULT_CAMERA = 5U;
+constexpr std::uint8_t  FAULT_CAPTURE_LOOP = 6U;
+constexpr std::uint8_t  FAULT_NO_CREDENTIALS = 7U;
+constexpr std::uint8_t  BLINK_SETUP_FAILED = 8U;
 constexpr std::uint32_t CRASH_LOOP_BOOTS = 3U;
 
 // Boots that did not reach 60 s of healthy RUN. RTC no-init memory survives a
@@ -72,6 +89,16 @@ constexpr std::uint32_t BOOT_COUNTER_MAGIC = 0x42325646U; // "FV2B"
 
 RTC_NOINIT_ATTR BootCounter boot_counter;
 
+// The setup mode request across the restart into it, with the fault code.
+struct SetupRequest {
+    std::uint32_t magic;
+    std::uint32_t code;
+};
+
+constexpr std::uint32_t SETUP_REQUEST_MAGIC = 0x53325646U; // "FV2S"
+
+RTC_NOINIT_ATTR SetupRequest setup_request;
+
 c5::ConfigStore   store;
 c5::StatusLed     led;
 c5::WifiLink      wifi;
@@ -80,7 +107,13 @@ c5::SpiReceiver   receiver;
 c5::ControlServer server;
 app::Ag32Manager  manager;
 app::AppBackend   backend;
+c5::SetupPortal   portal;
 bool              backend_started = false;
+
+// Set by record_fault() in RUN for the faults that send the C5 to setup mode;
+// the supervisor loop restarts into it. 0 while none.
+std::atomic<bool>         running { false };
+std::atomic<std::uint8_t> escalation { 0U };
 
 // The fault record, written once per distinct code per boot so that a fault
 // repeated by a recovery loop does not wear the flash.
@@ -140,6 +173,27 @@ void record_fault(std::uint8_t code) {
     ESP_LOGW(TAG, "fault %u recorded (%u since the last factory reset)", (unsigned) code, (unsigned) copy.total);
     store.save_fault(copy);
     if (backend_started) backend.set_fault_record(copy);
+
+    // Codes 2 to 6 arise while running; 1 and 7 are decided at boot. In SETUP
+    // the AG32 manager still records, but nothing escalates further.
+    if (running.load() && code >= FAULT_STATION && code <= FAULT_CAPTURE_LOOP) escalation.store(code);
+}
+
+// The setup request left by restart_into_setup(), consumed so that the boot
+// after setup mode runs normally. A power-on leaves garbage in RTC memory,
+// which the magic and the reset reason rule out.
+bool take_setup_request(esp_reset_reason_t reason, std::uint8_t& code) {
+    const bool valid = setup_request.magic == SETUP_REQUEST_MAGIC && reason == ESP_RST_SW && setup_request.code < 32U;
+
+    code = valid ? (std::uint8_t) setup_request.code : 0U;
+    setup_request.magic = 0U;
+    return valid;
+}
+
+// The faults that may clear by themselves: setup mode gives up on them after
+// 10 min without a visitor and tries RUN again, if credentials exist.
+bool transient(std::uint8_t code) {
+    return code == FAULT_STATION || code == FAULT_AG32_UNREACHABLE || code == FAULT_CAMERA || code == FAULT_CAPTURE_LOOP;
 }
 
 // Counts this boot. A deliberate restart (REBOOT, factory reset) is not a
@@ -162,6 +216,132 @@ void wipe(char* secret, std::size_t bytes) {
     for (std::size_t index = 0U; index < bytes; index++) target[index] = 0;
 }
 
+// A board without a key gets one, saved and shown once on the USB console.
+// The radio is still off, so the bootloader's entropy source feeds the RNG
+// meanwhile. printf, not esp_log: the log ring would forward the key to a PC.
+void generate_device_key(char (&key)[c5::DEVICE_KEY_MAX_BYTES + 1U]) {
+    bootloader_random_enable();
+    c5::device_key::generate(key);
+    bootloader_random_disable();
+    store.save_device_key(key);
+
+    ESP_LOGW(TAG, "no device key: generated and saved a new one, printed once on the console");
+    std::printf("\n==== Device key (write it on the label; it is also the setup access point password) ====\n"
+                "%s\n"
+                "==========================================================================================\n\n",
+                key);
+    std::fflush(stdout);
+}
+
+[[noreturn]] void failsafe(std::uint8_t code) {
+    ESP_LOGE(TAG, "FAILSAFE: setup mode could not start, blink code %u; reset or power-cycle to retry", (unsigned) code);
+    led.set_state(c5::LedState::FAILSAFE, code);
+
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(30000));
+        ESP_LOGE(TAG, "FAILSAFE, blink code %u", (unsigned) code);
+    }
+}
+
+// The application side of the setup page. status() runs in the HTTP server
+// task; restart() only arms the restart, which the supervisor loop performs.
+class SetupApp final : public c5::SetupBackend {
+public:
+    std::uint8_t              code = 0U;
+    std::uint32_t             boots = 0U;
+    std::int32_t              reset_reason = 0;
+    bool                      times_out = false;
+    std::atomic<std::int64_t> restart_at_us { 0 };
+
+    void status(c5::SetupStatus& status) override {
+        const app::HelloInfo hello = manager.hello();
+
+        portENTER_CRITICAL(&fault_lock);
+        status.fault_total = fault_record.total;
+        status.fault_uptime_s = fault_record.uptime_s;
+        portEXIT_CRITICAL(&fault_lock);
+
+        status.fault_code = this->code;
+        status.boots = this->boots;
+        status.reset_reason = this->reset_reason;
+        status.timeout_s = 0U;
+        if (this->times_out) {
+            const std::int64_t left_us = SETUP_TIMEOUT_US - (esp_timer_get_time() - portal.last_station_us());
+
+            status.timeout_s = left_us > 0 ? (std::uint32_t) (left_us / 1000000) : 0U;
+        }
+
+        std::snprintf(status.c5_version, sizeof(status.c5_version), "%s", esp_app_get_description()->version);
+        status.ag32_ready = manager.ready();
+        if (hello.valid) {
+            std::memcpy(status.ag32_version, hello.version, sizeof(status.ag32_version));
+            std::memcpy(status.bitstream, hello.bitstream, sizeof(status.bitstream));
+            std::memcpy(status.camera_status, hello.camera_status, sizeof(status.camera_status));
+            std::memcpy(status.camera_chip_id, hello.camera_chip_id, sizeof(status.camera_chip_id));
+        }
+    }
+
+    void restart() override {
+        this->restart_at_us.store(esp_timer_get_time() + SETUP_RESTART_DELAY_US);
+    }
+};
+
+SetupApp setup_app;
+
+// SETUP: the AG32 still comes up, for the page's status and its log lines,
+// but nothing listens for a PC. Never returns.
+[[noreturn]] void run_setup(std::uint8_t code, bool has_credentials, const c5::DeviceSettings& settings, const char* key) {
+    char ssid[app::DEVICE_NAME_MAX_BYTES + 1U] = {};
+
+    ESP_LOGW(TAG, "SETUP mode, fault code %u", (unsigned) code);
+    led.set_state(c5::LedState::SETUP);
+    manager.start(store, nullptr, settings.log_level_ag32, record_fault);
+
+    // The device key doubles as the WPA2 passphrase, which must be printable
+    // ASCII of 8 to 63 bytes; a development seed might not be.
+    if (!c5::device_key::valid(key)) {
+        ESP_LOGE(TAG, "the device key cannot serve as the access point password");
+        failsafe(code != 0U ? code : BLINK_SETUP_FAILED);
+    }
+
+    app::default_device_name(ssid);
+    setup_app.code = code;
+    setup_app.times_out = transient(code) && has_credentials;
+    if (!portal.start(store, wifi, setup_app, ssid, key)) failsafe(code != 0U ? code : BLINK_SETUP_FAILED);
+
+    ESP_LOGI(TAG, "setup access point %s is up, page at http://192.168.4.1/", ssid);
+
+    TickType_t    last_wake = xTaskGetTickCount();
+    std::uint32_t tick = 0U;
+
+    while (true) {
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(TICK_MS));
+        tick++;
+
+        const std::int64_t now_us = esp_timer_get_time();
+        const std::int64_t restart_at_us = setup_app.restart_at_us.load();
+
+        // A person chose to leave: the crash-loop count starts over.
+        if (restart_at_us != 0 && now_us >= restart_at_us) {
+            ESP_LOGW(TAG, "leaving setup mode on request");
+            boot_counter.count = 0U;
+            esp_restart();
+        }
+
+        if (setup_app.times_out && now_us - portal.last_station_us() >= SETUP_TIMEOUT_US) {
+            ESP_LOGW(TAG, "no station joined for 10 min after fault %u, trying normal operation again", (unsigned) code);
+            esp_restart();
+        }
+
+        if (tick % SETUP_REPORT_TICKS == 0U) {
+            ESP_LOGI(TAG,
+                     "setup mode: %u stations joined, heap free %u",
+                     (unsigned) wifi.access_point_stations(),
+                     (unsigned) esp_get_free_heap_size());
+        }
+    }
+}
+
 void configure_button() {
     gpio_config_t config = {};
 
@@ -179,10 +359,10 @@ unsigned stack_free(TaskHandle_t task) {
 }
 
 void print_report(std::uint8_t state, std::uint16_t epoch) {
-    const c5::ForwardCounters          forward = forwarder.counters();
-    const c5::Ag32LinkCounters&        link = manager.link_counters();
-    const c5::ControlServerCounters&   control = server.counters();
-    const app::Ag32ManagerCounters&    ag32 = manager.counters();
+    const c5::ForwardCounters        forward = forwarder.counters();
+    const c5::Ag32LinkCounters&      link = manager.link_counters();
+    const c5::ControlServerCounters& control = server.counters();
+    const app::Ag32ManagerCounters&  ag32 = manager.counters();
 
     ESP_LOGI(TAG,
              "records fwd %u enc %u drop %u retry %u | ready-low %u | uart req %u rep %u timeout %u bad %u | server dgram %u "
@@ -220,6 +400,20 @@ void print_report(std::uint8_t state, std::uint16_t epoch) {
 
 } // namespace
 
+namespace app {
+
+void restart_into_setup(std::uint8_t code) {
+    ESP_LOGW(TAG, "restarting into setup mode (fault code %u)", (unsigned) code);
+    setup_request.magic = SETUP_REQUEST_MAGIC;
+    setup_request.code = code;
+
+    // Lets the log line reach the console before the restart.
+    vTaskDelay(pdMS_TO_TICKS(50));
+    esp_restart();
+}
+
+} // namespace app
+
 extern "C" void app_main() {
     // First, so the ring holds the boot log too.
     c5::log_ring::install();
@@ -245,11 +439,16 @@ extern "C" void app_main() {
 
     fault_record = store.load_fault();
 
-    // Setup mode follows in M4; until then the crash loop is only recorded, once,
-    // on the boot that reaches the limit.
-    if (boots >= CRASH_LOOP_BOOTS) {
+    // A requested setup mode wins; otherwise a crash loop leads there. The
+    // crash loop is recorded once, on the boot that reaches the limit.
+    std::uint8_t setup_code = 0U;
+    bool         setup = take_setup_request(reset_reason, setup_code);
+
+    if (!setup && boots >= CRASH_LOOP_BOOTS) {
         ESP_LOGW(TAG, "crash loop: %u boots without a healthy run", (unsigned) boots);
         if (boots == CRASH_LOOP_BOOTS) record_fault(FAULT_CRASH_LOOP);
+        setup = true;
+        setup_code = FAULT_CRASH_LOOP;
     }
 
     const c5::DeviceSettings settings = store.load_device();
@@ -258,82 +457,88 @@ extern "C" void app_main() {
     led.set_options(settings.status_led_brightness, settings.status_led_capture_off != 0U);
     configure_button();
 
-    // The device key authenticates pairing; it is never printed.
+    // The device key authenticates pairing and is the setup access point
+    // password; it is never logged.
     char        key_buffer[c5::DEVICE_KEY_MAX_BYTES + 1U] = {};
-    const char* key = nullptr;
+    const char* key = key_buffer;
 
-    if (store.load_device_key(key_buffer)) {
-        key = key_buffer;
-    } else {
+    if (!store.load_device_key(key_buffer)) {
         const char* const seed = c5::dev_seed_device_key();
 
         if (seed != nullptr && seed[0] != '\0') {
             ESP_LOGW(TAG, "device key from the development seed");
             key = seed;
         } else {
-            ESP_LOGE(TAG, "no device key: pairing is impossible until one is provisioned");
+            generate_device_key(key_buffer);
         }
     }
 
     // ConfigStore and WifiSettings share the 32 + 1 and 64 + 1 byte buffers.
     c5::WifiSettings wifi_settings;
-    bool             networking = true;
+    bool             has_credentials = true;
 
     if (store.load_wifi(wifi_settings.ssid, wifi_settings.password)) {
         ESP_LOGI(TAG, "Wi-Fi credentials from NVS (SSID %s)", wifi_settings.ssid);
     } else if (c5::dev_seed_wifi(wifi_settings)) {
         ESP_LOGW(TAG, "Wi-Fi credentials from the development seed (SSID %s)", wifi_settings.ssid);
     } else {
-        networking = false;
+        has_credentials = false;
     }
 
-    if (!networking) {
-        // Setup mode is M4: the AG32 still comes up for the console log, but
-        // nothing listens on the network.
-        ESP_LOGE(TAG, "no Wi-Fi credentials: networking stays off (setup mode is not implemented yet)");
+    if (!setup && !has_credentials) {
+        ESP_LOGW(TAG, "no Wi-Fi credentials");
         record_fault(FAULT_NO_CREDENTIALS);
-        led.set_state(c5::LedState::FAILSAFE, FAULT_NO_CREDENTIALS);
-        manager.start(store, nullptr, settings.log_level_ag32, record_fault);
-    } else {
-        wifi_settings.band = (c5::WifiBand) settings.wifi_band;
-        wifi_settings.tx_power_dbm = settings.wifi_tx_power_dbm;
-
-        backend.start(store, settings, manager, wifi, led, forwarder, receiver, server);
-        backend_started = true;
-        backend.set_fault_record(fault_record);
-
-        wifi.start(wifi_settings);
-        wipe(wifi_settings.password, sizeof(wifi_settings.password));
-        forwarder.start();
-
-        // The golden record of protocol/v2 through the same AES-CTR path as the
-        // live records, so a broken cipher shows at boot and not as a PC that
-        // cannot decrypt.
-        if (c5::UdpForwarder::self_test()) ESP_LOGI(TAG, "AES-CTR record self-test PASS");
-        else ESP_LOGE(TAG, "AES-CTR record self-test FAIL: encrypted records will not decrypt");
-
-        // The manager's first use of the server follows its first bring-up,
-        // seconds after server.start().
-        manager.start(store, &server, settings.log_level_ag32, record_fault);
-        server.start(store, backend, forwarder, key);
-        receiver.start(router);
-
-        xTaskCreate(receiver_task, "spi_rx", RECEIVER_STACK_BYTES, nullptr, RECEIVER_PRIORITY, &receiver_handle);
-        xTaskCreate(server_task, "ctrl", SERVER_STACK_BYTES, nullptr, SERVER_PRIORITY, &server_handle);
-        ESP_LOGI(TAG, "station started on band %u, control server and SPI receiver running", (unsigned) settings.wifi_band);
+        setup = true;
+        setup_code = FAULT_NO_CREDENTIALS;
     }
+
+    if (setup) {
+        wipe(wifi_settings.password, sizeof(wifi_settings.password));
+        setup_app.boots = boots;
+        setup_app.reset_reason = (std::int32_t) reset_reason;
+        run_setup(setup_code, has_credentials, settings, key);
+    }
+
+    wifi_settings.band = (c5::WifiBand) settings.wifi_band;
+    wifi_settings.tx_power_dbm = settings.wifi_tx_power_dbm;
+
+    backend.start(store, settings, manager, wifi, led, forwarder, receiver, server);
+    backend_started = true;
+    backend.set_fault_record(fault_record);
+
+    wifi.start(wifi_settings);
+    wipe(wifi_settings.password, sizeof(wifi_settings.password));
+    forwarder.start();
+
+    // The golden record of protocol/v2 through the same AES-CTR path as the
+    // live records, so a broken cipher shows at boot and not as a PC that
+    // cannot decrypt.
+    if (c5::UdpForwarder::self_test()) ESP_LOGI(TAG, "AES-CTR record self-test PASS");
+    else ESP_LOGE(TAG, "AES-CTR record self-test FAIL: encrypted records will not decrypt");
+
+    // The manager's first use of the server follows its first bring-up,
+    // seconds after server.start().
+    manager.start(store, &server, settings.log_level_ag32, record_fault);
+    server.start(store, backend, forwarder, key);
+    receiver.start(router);
+
+    xTaskCreate(receiver_task, "spi_rx", RECEIVER_STACK_BYTES, nullptr, RECEIVER_PRIORITY, &receiver_handle);
+    xTaskCreate(server_task, "ctrl", SERVER_STACK_BYTES, nullptr, SERVER_PRIORITY, &server_handle);
+    ESP_LOGI(TAG, "station started on band %u, control server and SPI receiver running", (unsigned) settings.wifi_band);
 
     // The server copied the key.
     wipe(key_buffer, sizeof(key_buffer));
+    running.store(true);
 
-    TickType_t    last_wake = xTaskGetTickCount();
-    std::uint32_t tick = 0U;
-    c5::LedState  shown = networking ? c5::LedState::BOOTING : c5::LedState::FAILSAFE;
-    std::int64_t  healthy_since_us = 0;
-    bool          confirmed = false;
-    bool          exhaustion_handled = false;
-    std::int64_t  button_since_us = 0;
-    bool          button_reported = false;
+    TickType_t         last_wake = xTaskGetTickCount();
+    std::uint32_t      tick = 0U;
+    c5::LedState       shown = c5::LedState::BOOTING;
+    const std::int64_t station_started_us = esp_timer_get_time();
+    bool               station_ever_up = false;
+    std::int64_t       healthy_since_us = 0;
+    bool               confirmed = false;
+    bool               exhaustion_handled = false;
+    std::int64_t       button_since_us = 0;
 
     while (true) {
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(TICK_MS));
@@ -346,59 +551,72 @@ extern "C" void app_main() {
         manager.capture_state(state, epoch);
         led.set_capture_running(state == app::CAPTURE_RUNNING);
 
-        if (networking) {
-            const bool         station_up = wifi.connected();
-            const bool         pc_connected = server.connected();
-            const c5::LedState next = !manager.first_bring_up_done() ? c5::LedState::BOOTING
-                                      : !station_up                  ? c5::LedState::WIFI_CONNECTING
-                                      : pc_connected                 ? c5::LedState::STREAMING
-                                                                     : c5::LedState::IDLE;
+        const bool         station_up = wifi.connected();
+        const bool         pc_connected = server.connected();
+        const c5::LedState next = !manager.first_bring_up_done() ? c5::LedState::BOOTING
+                                  : !station_up                  ? c5::LedState::WIFI_CONNECTING
+                                  : pc_connected                 ? c5::LedState::STREAMING
+                                                                 : c5::LedState::IDLE;
 
-            if (next != shown) {
-                led.set_state(next);
-                shown = next;
-            }
-
-            backend.poll();
-
-            // The forwarder stops an encrypted stream before a counter block
-            // would repeat; the connection must end with it.
-            if (pc_connected && forwarder.key_exhausted() && !exhaustion_handled) {
-                server.end_connection("data key exhausted");
-                exhaustion_handled = true;
-            }
-            if (!pc_connected) exhaustion_handled = false;
-
-            // 60 s with the station up and the AG32 ready is a healthy run: the
-            // crash-loop count restarts and an updated image is kept.
-            if (station_up && manager.ready()) {
-                if (healthy_since_us == 0) healthy_since_us = now_us;
-            } else {
-                healthy_since_us = 0;
-            }
-
-            if (!confirmed && healthy_since_us != 0 && now_us - healthy_since_us >= HEALTHY_RUN_US) {
-                const esp_err_t result = esp_ota_mark_app_valid_cancel_rollback();
-
-                boot_counter.count = 0U;
-                confirmed = true;
-                ESP_LOGI(TAG, "healthy run: boot counter cleared, image confirmed (%s)", esp_err_to_name(result));
-            }
+        if (next != shown) {
+            led.set_state(next);
+            shown = next;
         }
 
-        if (tick % REPORT_TICKS == 0U) print_report(state, epoch);
-        if (networking && tick % WIFI_REPORT_TICKS == 0U) wifi.print_state();
+        backend.poll();
 
-        // SW3 held for 3 s will enter setup mode (M4).
+        // The forwarder stops an encrypted stream before a counter block
+        // would repeat; the connection must end with it.
+        if (pc_connected && forwarder.key_exhausted() && !exhaustion_handled) {
+            server.end_connection("data key exhausted");
+            exhaustion_handled = true;
+        }
+        if (!pc_connected) exhaustion_handled = false;
+
+        // 60 s with the station up and the AG32 ready is a healthy run: the
+        // crash-loop count restarts and an updated image is kept.
+        if (station_up && manager.ready()) {
+            if (healthy_since_us == 0) healthy_since_us = now_us;
+        } else {
+            healthy_since_us = 0;
+        }
+
+        if (!confirmed && healthy_since_us != 0 && now_us - healthy_since_us >= HEALTHY_RUN_US) {
+            const esp_err_t result = esp_ota_mark_app_valid_cancel_rollback();
+
+            boot_counter.count = 0U;
+            confirmed = true;
+            ESP_LOGI(TAG, "healthy run: boot counter cleared, image confirmed (%s)", esp_err_to_name(result));
+        }
+
+        // Only the first connection has a deadline: a router that goes away
+        // later is waited for, as the station reconnects by itself.
+        if (station_up) station_ever_up = true;
+        if (!station_ever_up && now_us - station_started_us >= STATION_TIMEOUT_US) {
+            ESP_LOGE(TAG, "no station address 120 s after the start");
+            record_fault(FAULT_STATION);
+        }
+        if (wifi.auth_failures() >= AUTH_FAILURES_LIMIT) {
+            ESP_LOGE(TAG, "%u authentication failures in a row", (unsigned) wifi.auth_failures());
+            record_fault(FAULT_STATION);
+        }
+
+        const std::uint8_t fault = escalation.load();
+
+        if (fault != 0U) app::restart_into_setup(fault);
+
+        if (tick % REPORT_TICKS == 0U) print_report(state, epoch);
+        if (tick % WIFI_REPORT_TICKS == 0U) wifi.print_state();
+
+        // SW3 held for 3 s enters setup mode.
         if (gpio_get_level(c5::BOOT_BUTTON) == 0) {
             if (button_since_us == 0) button_since_us = now_us;
-            if (!button_reported && now_us - button_since_us >= BUTTON_HOLD_US) {
-                ESP_LOGW(TAG, "BOOT button held: setup mode is not implemented yet");
-                button_reported = true;
+            if (now_us - button_since_us >= BUTTON_HOLD_US) {
+                ESP_LOGW(TAG, "BOOT button held for 3 s");
+                app::restart_into_setup(0U);
             }
         } else {
             button_since_us = 0;
-            button_reported = false;
         }
     }
 }

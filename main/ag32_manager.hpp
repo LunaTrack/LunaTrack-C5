@@ -201,6 +201,7 @@ private:
     std::int64_t     last_restart_us = 0;
     std::uint32_t    fault_times_s[5] = {};
     std::size_t      fault_index = 0U;
+    std::uint32_t    start_timeouts = 0U;
     c5::ControlFrame reply {};
     std::uint8_t     payload[c5::CONTROL_MAX_PAYLOAD_BYTES] = {};
     Command          command {};

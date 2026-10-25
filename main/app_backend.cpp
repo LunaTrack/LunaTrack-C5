@@ -15,6 +15,7 @@
 #include "control_server.hpp"
 #include "spi_receiver.hpp"
 #include "status_led.hpp"
+#include "supervisor.hpp"
 #include "udp_forwarder.hpp"
 #include "wifi_link.hpp"
 
@@ -257,6 +258,7 @@ void AppBackend::poll() {
     bool               change_band = false;
     std::uint8_t       band = 0U;
     bool               restart = false;
+    bool               setup = false;
 
     xSemaphoreTake(this->mutex, portMAX_DELAY);
     if (this->policy_pending) {
@@ -271,6 +273,7 @@ void AppBackend::poll() {
         this->band_pending = false;
     }
     restart = this->restart_pending && now_us >= this->restart_at_us;
+    setup = this->setup_pending && now_us >= this->setup_at_us;
     xSemaphoreGive(this->mutex);
 
     // Outside the lock: these post to other tasks or block.
@@ -288,6 +291,8 @@ void AppBackend::poll() {
         this->store->factory_reset();
         esp_restart();
     }
+
+    if (setup) restart_into_setup(0U);
 }
 
 void AppBackend::set_fault_record(const c5::FaultRecord& record) {
@@ -683,9 +688,9 @@ std::size_t AppBackend::status(std::uint8_t data_flags, std::uint8_t* out, std::
     // Zeros until the first STATUS after a bring-up.
     this->manager->status(ag32);
 
-    const c5::ForwardCounters    forward = this->forwarder->counters();
-    const c5::Ag32LinkCounters&  link = this->manager->link_counters();
-    const c5::WifiInfo           radio = this->wifi->info();
+    const c5::ForwardCounters   forward = this->forwarder->counters();
+    const c5::Ag32LinkCounters& link = this->manager->link_counters();
+    const c5::WifiInfo          radio = this->wifi->info();
 
     std::memset(out, 0, STATUS_RESULT_BYTES);
     out[0] = state;
@@ -778,12 +783,16 @@ void AppBackend::connection_ended() {
 }
 
 bool AppBackend::supports_setup() {
-    // Setup mode is milestone M4.
-    return false;
+    return true;
 }
 
 void AppBackend::enter_setup() {
-    ESP_LOGW(TAG, "setup mode is not implemented yet");
+    // As for the factory reset, the restart waits for the ACK to leave.
+    ESP_LOGW(TAG, "setup mode requested by the PC");
+    xSemaphoreTake(this->mutex, portMAX_DELAY);
+    this->setup_pending = true;
+    this->setup_at_us = esp_timer_get_time() + DEFERRAL_US;
+    xSemaphoreGive(this->mutex);
 }
 
 void AppBackend::factory_reset() {

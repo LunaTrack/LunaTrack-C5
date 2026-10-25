@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace c5 {
@@ -13,9 +14,9 @@ enum class WifiBand : std::uint8_t {
 };
 
 struct WifiSettings {
-    char     ssid[33] = {};
-    char     password[65] = {};
-    WifiBand band = WifiBand::FIVE_GHZ;
+    char        ssid[33] = {};
+    char        password[65] = {};
+    WifiBand    band = WifiBand::FIVE_GHZ;
     std::int8_t tx_power_dbm = 20;
 };
 
@@ -28,14 +29,66 @@ struct WifiInfo {
     std::uint8_t phy = 255U;
 };
 
-// Wi-Fi station. Power save is off so the radio never sleeps between records.
-// The link reconnects by itself after a disconnect. The driver never stores the
-// credentials (CONFIG_ESP_WIFI_NVS_ENABLED is off); they come from the caller.
+// One access point found by scan(). auth is the driver's wifi_auth_mode_t.
+struct ScanRecord {
+    char         ssid[33] = {};
+    std::int8_t  rssi = 0;
+    std::uint8_t channel = 0U;
+    std::uint8_t auth = 0U;
+    bool         five_ghz = false;
+};
+
+// The setup page's test connection.
+enum class TestState : std::uint8_t {
+    IDLE, // none started
+    RUNNING,
+    CONNECTED, // got an address; the station has disconnected again since
+    FAILED,    // reason holds the last disconnect reason, 0 for the timeout
+};
+
+struct TestResult {
+    TestState     state = TestState::IDLE;
+    std::uint8_t  reason = 0U;  // wifi_err_reason_t
+    std::uint32_t address = 0U; // IPv4, network byte order, when CONNECTED
+    std::uint8_t  channel = 0U; // of the access point, when CONNECTED
+};
+
+// Wi-Fi station for RUN, or the setup access point with a station beside it
+// for SETUP (docs/SUPERVISOR.md); one of start() and start_access_point() is
+// called once per boot. Power save is off so the radio never sleeps between
+// records. In RUN the station reconnects by itself after a disconnect; in
+// SETUP it connects only for a test. The driver never stores the credentials
+// (CONFIG_ESP_WIFI_NVS_ENABLED is off); they come from the caller.
 class WifiLink {
 public:
     // Starts the station and returns at once; the connection comes up in the
     // background and connected() reports it.
     void start(const WifiSettings& settings);
+
+    // SETUP: starts the driver in AP+STA mode with a WPA2-PSK access point on
+    // 2.4 GHz channel 1 at 192.168.4.1, its DHCP server handing out that
+    // address as DNS server and as the captive portal URI (RFC 8910). Returns
+    // the first driver error instead of aborting, so the supervisor can fall
+    // back to FAILSAFE. password must satisfy device_key::valid().
+    int start_access_point(const char* ssid, const char* password);
+
+    // SETUP: a blocking scan of both bands (a few seconds; the access point
+    // leaves its channel meanwhile, which joined phones tolerate). Fills at
+    // most capacity records, strongest first, hidden networks left out, and
+    // returns their number, or -1 when the driver refuses.
+    int scan(ScanRecord* records, std::size_t capacity);
+
+    // SETUP: starts a test connection with settings in the background and
+    // returns false if one is running or the driver refuses. The station
+    // tries for up to 20 s, then disconnects either way. The test always
+    // allows both bands; the band setting applies in RUN. In AP+STA mode the
+    // access point follows the station's channel, so a phone joined to it may
+    // drop off and rejoin while the test runs on another channel.
+    bool       begin_test(const WifiSettings& settings);
+    TestResult test_result() const;
+
+    // SETUP: the stations joined to the access point now.
+    std::uint32_t access_point_stations() const;
 
     // Switches the band and reconnects. Returns false, with the station left as
     // it was, when the driver refuses.
@@ -64,7 +117,7 @@ public:
 // Development seed from the git-ignored secrets.hpp next to this header (copy
 // secrets.hpp.example), for boards without provisioned credentials. Returns
 // false when secrets.hpp is absent or holds no such value. Never print them.
-bool dev_seed_wifi(WifiSettings& settings);
+bool        dev_seed_wifi(WifiSettings& settings);
 const char* dev_seed_device_key();
 
 } // namespace c5
