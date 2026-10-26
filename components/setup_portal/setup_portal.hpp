@@ -40,7 +40,8 @@ protected:
 };
 
 // Setup mode (docs/SUPERVISOR.md, Setup mode and Setup page API): the access
-// point, a captive DNS on UDP 53 that answers every A query with 192.168.4.1,
+// point, a captive DNS on UDP 53 that answers every A query with 192.168.4.1
+// (the page is served as SETUP_URL),
 // and esp_http_server on port 80 serving the embedded gzip page and the JSON
 // API under /api/. It reads and writes the Wi-Fi credentials, the device
 // name, the device key and the sessions in the store directly; it never logs

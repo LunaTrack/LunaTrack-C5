@@ -62,10 +62,6 @@ constexpr std::size_t   SCAN_LIMIT = 32U;
 constexpr std::uint32_t TEST_TIMEOUT_MS = 20000U;
 constexpr std::uint32_t TEST_POLL_MS = 100U;
 
-// The DHCP server keeps the pointer, so the URI must outlive it. 192.168.4.1
-// is the default address of the access point netif.
-char captive_portal_uri[] = "http://192.168.4.1/";
-
 bool is_auth_failure(std::uint8_t reason) {
     return reason == WIFI_REASON_AUTH_FAIL || reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT
            || reason == WIFI_REASON_HANDSHAKE_TIMEOUT || reason == WIFI_REASON_AUTH_EXPIRE
@@ -258,12 +254,10 @@ esp_err_t configure_dhcp_server() {
                                     sizeof(offer_dns));
     if (failed("esp_netif_dhcps_option (DNS)", result)) return result;
 
-    result = esp_netif_dhcps_option(access_point_netif,
-                                    ESP_NETIF_OP_SET,
-                                    ESP_NETIF_CAPTIVEPORTAL_URI,
-                                    captive_portal_uri,
-                                    sizeof(captive_portal_uri) - 1U);
-    if (failed("esp_netif_dhcps_option (captive portal)", result)) return result;
+    // No captive-portal option (114): RFC 8910 makes it the URL of an RFC 8908
+    // JSON API that must be HTTPS, which this server cannot offer. Phones find
+    // the portal by their connectivity probes instead, as in the Espressif
+    // captive_portal example, which leaves the option off by default.
 
     result = esp_netif_dhcps_start(access_point_netif);
     failed("esp_netif_dhcps_start", result);

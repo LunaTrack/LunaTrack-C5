@@ -309,7 +309,7 @@ SetupApp setup_app;
     setup_app.times_out = transient(code) && has_credentials;
     if (!portal.start(store, wifi, setup_app, ssid, key)) failsafe(code != 0U ? code : BLINK_SETUP_FAILED);
 
-    ESP_LOGI(TAG, "setup access point %s is up, page at http://192.168.4.1/", ssid);
+    ESP_LOGI(TAG, "setup access point %s is up, page at %s or http://%s/", ssid, c5::SETUP_URL, c5::SETUP_ADDRESS);
 
     TickType_t    last_wake = xTaskGetTickCount();
     std::uint32_t tick = 0U;

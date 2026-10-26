@@ -5,6 +5,17 @@
 
 namespace c5 {
 
+// The setup page's name, so that a phone shows a readable address instead of
+// 192.168.4.1. Browsers accept .local as a name where they would search for
+// an unknown top-level domain. Phones resolve .local by mDNS (the setup
+// portal answers for SETUP_MDNS_NAME); a few send it to the DHCP DNS server
+// instead, and the captive DNS answers every name with the access point's
+// address.
+constexpr char SETUP_MDNS_NAME[] = "lunatrack";
+constexpr char SETUP_HOST[] = "lunatrack.local";
+constexpr char SETUP_URL[] = "http://lunatrack.local/";
+constexpr char SETUP_ADDRESS[] = "192.168.4.1";
+
 // Station band, as the device setting WIFI_BAND (facial_v2_hdl
 // protocol/v2/CONFIG_PARAMS.md).
 enum class WifiBand : std::uint8_t {

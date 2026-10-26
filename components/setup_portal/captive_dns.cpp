@@ -32,6 +32,13 @@ constexpr std::uint16_t FLAG_RA = 0x0080U;
 
 constexpr std::uint8_t PORTAL_ADDRESS[4] = { 192U, 168U, 4U, 1U };
 
+// The first queries of a boot are logged at debug level, to see whether a
+// phone's connectivity probe asks this server at all (a phone with private
+// DNS does not); after that the log would only repeat itself.
+constexpr unsigned LOGGED_QUERIES = 48U;
+
+unsigned logged_queries = 0U;
+
 // Static: the task stack is only 3 KB and there is one task.
 std::uint8_t request[MAX_PACKET_BYTES];
 std::uint8_t reply[MAX_PACKET_BYTES + ANSWER_BYTES];
@@ -43,6 +50,32 @@ std::uint16_t get16(const std::uint8_t* bytes) {
 void put16(std::uint8_t* bytes, std::uint16_t value) {
     bytes[0] = (std::uint8_t) (value >> 8);
     bytes[1] = (std::uint8_t) value;
+}
+
+void log_query(std::size_t name_end, std::uint16_t type) {
+    if (logged_queries >= LOGGED_QUERIES) return;
+
+    logged_queries++;
+
+    char        name[128];
+    std::size_t length = 0U;
+
+    for (std::size_t position = HEADER_BYTES; position < name_end && request[position] != 0U;) {
+        const std::uint8_t label = request[position++];
+
+        for (std::uint8_t i = 0U; i < label && length + 2U < sizeof name; i++) {
+            const char c = (char) request[position + i];
+
+            name[length++] = (c > ' ' && c < 0x7F) ? c : '?';
+        }
+
+        position += label;
+
+        if (length + 1U < sizeof name) name[length++] = '.';
+    }
+
+    name[length] = '\0';
+    ESP_LOGD(TAG, "DNS query %s type %u", name, (unsigned) type);
 }
 
 // Builds the reply to the first question of a standard query. Returns its
@@ -78,6 +111,7 @@ std::size_t build_reply(std::size_t length) {
     const std::uint16_t type = get16(request + position);
     const std::uint16_t klass = get16(request + position + 2);
 
+    log_query(position, type);
     position += 4U;
 
     // Only the first question is answered and echoed.

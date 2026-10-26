@@ -1,10 +1,21 @@
 dependencies:
+  espressif/mdns:
+    component_hash: 7c0fa01a1cd0e72a87ec1928c3b661c0a3a9034a6d3a69dcf4850db8c6f272db
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.10.1
   idf:
     source:
       type: idf
     version: 6.0.0
 direct_dependencies:
+- espressif/mdns
 - idf
-manifest_hash: e44bf68eca6b7b264ddae08cd014cd3294c0473230381b6d6f88ed18ec879038
+manifest_hash: 727fcecbd3d3a0ce19a8024196178d4c747b75b1e5f1d09ee2f2e355681b5575
 target: esp32c5
 version: 3.0.0

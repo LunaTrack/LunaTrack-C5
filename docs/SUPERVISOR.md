@@ -79,6 +79,21 @@ cleared, not in the recovery loops.
   DNS that answers every name with that address. The page is a single HTML
   file, gzip-compressed and embedded in the firmware, talking to a JSON API
   under `/api/`.
+- **Captive portal.** The page's name is `http://lunatrack.local/`. An mDNS
+  responder answers for `lunatrack.local`, since phones resolve `.local` by
+  mDNS; the captive DNS answers it too, for those that ask it instead. Every
+  redirect points there. Joining needs only the WPA2 key; the portal adds
+  no second sign-in.
+- **Portal sheet.** Phones check for internet access by fetching a known
+  URL. The DNS sends that request to the C5, which answers with a redirect
+  to the page, so a phone may open its portal sheet on its own. Whether it
+  does is up to the phone: a Samsung phone receives the redirect for
+  `/generate_204` but shows no sheet, and the page then has to be opened by
+  hand. This is accepted. DHCP offers no captive-portal option (114): RFC
+  8910 makes it the URL of an RFC 8908 API, which must be HTTPS, and while
+  the option was offered the same phone sent no probe at all. With debug
+  logging, the first 48 DNS queries of a boot and every redirect are
+  logged.
 - **Page sections.**
   - Status: mode, fault code and description, uptime, boot and fault history,
     C5 and AG32 versions, bitstream hash, camera status.
@@ -105,7 +120,8 @@ cleared, not in the recovery loops.
 
 ## Setup page API
 
-The HTTP server answers on port 80 at `192.168.4.1`. Every response carries
+The HTTP server answers on port 80 at `192.168.4.1`, under the name
+`lunatrack.local`. Every response carries
 `Cache-Control: no-store`. JSON responses use `Content-Type:
 application/json`; strings are UTF-8 with `"`, `\` and control characters
 escaped. POST bodies are `application/x-www-form-urlencoded` (no JSON
@@ -115,7 +131,7 @@ parser on the device), at most 512 bytes; a larger or malformed body gets
 
 | Method and path | Request | Response |
 | --- | --- | --- |
-| `GET /` | | The page, `text/html`, `Content-Encoding: gzip` |
+| `GET /` | | The page, `text/html`, `Content-Encoding: gzip`, when the `Host` is `lunatrack.local` or `192.168.4.1` (any port) or absent; otherwise the redirect below |
 | `GET /api/status` | | See below |
 | `GET /api/scan` | | `{"networks":[{"ssid","rssi","channel","band":"2.4"\|"5","auth":"open"\|"wep"\|"wpa"\|"wpa2"\|"wpa3"\|"other"}]}`, at most 24, strongest first; blocks for the scan |
 | `POST /api/wifi` | `ssid`, `password`, `band` (0 5 GHz, 1 2.4 GHz, 2 both), `keep_password` (1: keep the stored password, allowed only when `ssid` equals the stored SSID) | `{"ok":true}`, then the C5 saves and restarts into `BOOT` |
@@ -127,7 +143,7 @@ parser on the device), at most 512 bytes; a larger or malformed body gets
 | `GET /api/logs?cursor=N` | `cursor` from the previous `next`, absent for the oldest line kept | `{"next":N,"skipped":N,"lines":[{"seq","t":ms,"src":"C5"\|"AG32","level":0-3,"text"}]}`, at most 32 lines |
 | `POST /api/restart` | | `{"ok":true}`, then the restart into `BOOT` |
 | `POST /api/factory_reset` | `confirm=reset` | `{"ok":true}`, then the reset (the device key stays) and the restart |
-| any other `GET` | | `302` to `http://192.168.4.1/`, so phones open the page as a captive portal |
+| any other path | | `302` to `http://lunatrack.local/` with a short HTML body (iOS ignores an empty redirect). This answers the connectivity probes of Android (`/generate_204`, `/gen_204`), Apple (`/hotspot-detect.html`, `/library/test/success.html`), Windows (`/connecttest.txt`, `/ncsi.txt`, `/redirect`) and Firefox (`/canonical.html`, `/success.txt`), so each opens its portal sheet. The connection is closed after a request with a body, since the body is left unread |
 
 `GET /api/status`:
 

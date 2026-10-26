@@ -4,7 +4,9 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <esp_wifi_types.h>
+#include <mdns.h>
 #include <sdkconfig.h>
+#include <strings.h>
 
 #include <algorithm>
 #include <atomic>
@@ -29,8 +31,6 @@ namespace {
 
 constexpr char TAG[] = "setup";
 
-constexpr char PORTAL_URL[] = "http://192.168.4.1/";
-
 constexpr std::size_t BODY_MAX_BYTES = 512U;
 constexpr int         BODY_RECV_RETRIES = 3;
 
@@ -44,8 +44,10 @@ constexpr std::size_t LOG_LINES_MAX = 32U;
 // log_ring keeps 48 lines; a reader without a cursor starts at the oldest.
 constexpr std::uint32_t RING_LINES = 48U;
 
-// 3 sockets are the server's own and one is the DNS socket.
-constexpr std::uint16_t HTTP_MAX_SOCKETS = (std::uint16_t) std::min<int>(7, CONFIG_LWIP_MAX_SOCKETS - 4);
+// 3 sockets are the server's own and one is the DNS socket. A phone opens
+// several connections at once right after joining (probes, the page and
+// its polls), so the server takes all the rest, up to 12.
+constexpr std::uint16_t HTTP_MAX_SOCKETS = (std::uint16_t) std::min<int>(12, CONFIG_LWIP_MAX_SOCKETS - 4);
 
 struct Portal {
     ConfigStore*  store = nullptr;
@@ -389,7 +391,48 @@ const char* effective_name(const DeviceSettings& device) {
     return device.device_name[0] != '\0' ? device.device_name : portal.ssid;
 }
 
+// iOS opens its portal sheet only for a redirect with a body; an empty one
+// reads as a working network (the Espressif captive_portal example). The
+// debug log line shows whether a phone's probe arrived at all.
+esp_err_t send_redirect(httpd_req_t* request) {
+    char host[48] = {};
+
+    httpd_req_get_hdr_value_str(request, "Host", host, sizeof host);
+    ESP_LOGD(TAG, "redirect http://%s%s", host, request->uri);
+
+    char body[96];
+
+    std::snprintf(body, sizeof body, "<!DOCTYPE html><a href=\"%s\">Luna Tracker setup</a>", SETUP_URL);
+
+    begin_response(request, "302 Found", "text/html");
+    httpd_resp_set_hdr(request, "Location", SETUP_URL);
+    httpd_resp_send(request, body, HTTPD_RESP_USE_STRLEN);
+    return ESP_OK;
+}
+
+// True when the request names the setup page by SETUP_HOST or by the bare
+// address, with or without a port, or names nothing (HTTP/1.0). The address
+// stays served for clients whose own DNS bypasses the captive one.
+bool is_portal_host(httpd_req_t* request) {
+    char host[48];
+
+    const esp_err_t found = httpd_req_get_hdr_value_str(request, "Host", host, sizeof host);
+
+    if (found == ESP_ERR_NOT_FOUND) return true;
+    if (found != ESP_OK) return false;
+
+    char* port = std::strchr(host, ':');
+
+    if (port != nullptr) *port = '\0';
+
+    return strcasecmp(host, SETUP_HOST) == 0 || std::strcmp(host, SETUP_ADDRESS) == 0;
+}
+
+// "/" under any other name is a connectivity probe or a typed address. It is
+// redirected so that the portal sheet and the address bar show SETUP_HOST.
 esp_err_t handle_page(httpd_req_t* request) {
+    if (!is_portal_host(request)) return send_redirect(request);
+
     begin_response(request, nullptr, "text/html; charset=utf-8");
     httpd_resp_set_hdr(request, "Content-Encoding", "gzip");
     httpd_resp_send(request, (const char*) page_start, (ssize_t) (page_end - page_start));
@@ -785,11 +828,13 @@ esp_err_t handle_factory_reset_post(httpd_req_t* request) {
 }
 
 // Phones probe a known URL and open the portal when it does not answer as
-// expected, so every unknown path redirects to the page.
+// expected, so every unknown path redirects to the page. This answers the
+// Android (/generate_204, /gen_204), Apple (/hotspot-detect.html,
+// /library/test/success.html), Windows (/connecttest.txt, /ncsi.txt,
+// /redirect) and Firefox (/canonical.html, /success.txt) probes without a
+// route each.
 esp_err_t handle_not_found(httpd_req_t* request, httpd_err_code_t) {
-    begin_response(request, "302 Found", "text/plain");
-    httpd_resp_set_hdr(request, "Location", PORTAL_URL);
-    httpd_resp_send(request, nullptr, 0);
+    send_redirect(request);
 
     // An unread body of another method would corrupt the next request.
     return request->method == HTTP_GET ? ESP_OK : ESP_FAIL;
@@ -831,6 +876,18 @@ bool SetupPortal::start(ConfigStore& store, WifiLink& wifi, SetupBackend& backen
 
     if (!captive_dns_start()) return false;
 
+    // The page still works by address and through the captive DNS, so a
+    // failed mDNS start is no reason for failsafe.
+    const esp_err_t mdns_started = mdns_init();
+
+    if (mdns_started == ESP_OK) {
+        mdns_hostname_set(SETUP_MDNS_NAME);
+        mdns_instance_name_set("Luna Tracker setup");
+        mdns_service_add(nullptr, "_http", "_tcp", 80U, nullptr, 0U);
+    } else {
+        ESP_LOGW(TAG, "mDNS failed: %s", esp_err_to_name(mdns_started));
+    }
+
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
 
     config.server_port = 80U;
@@ -859,7 +916,7 @@ bool SetupPortal::start(ConfigStore& store, WifiLink& wifi, SetupBackend& backen
 
     httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, handle_not_found);
 
-    ESP_LOGI(TAG, "setup portal on %s", PORTAL_URL);
+    ESP_LOGI(TAG, "setup portal on %s", SETUP_URL);
     return true;
 }
 
