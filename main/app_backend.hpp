@@ -9,6 +9,7 @@
 
 #include "config_store.hpp"
 #include "control_backend.hpp"
+#include "ota_update.hpp"
 
 namespace c5 {
 class ControlServer;
@@ -21,6 +22,12 @@ class WifiLink;
 namespace app {
 
 class Ag32Manager;
+class RecordProbe;
+
+// The UPDATE_STATUS result: the 10 bytes of c5::UpdateStatus, then the
+// camera or stream of a regression (0xFF for none) and the C5 identity of the
+// update (1+L).
+constexpr std::size_t UPDATE_STATUS_RESULT_MAX_BYTES = c5::UPDATE_STATUS_BYTES + 1U + 1U + 32U;
 
 constexpr std::size_t DEVICE_NAME_MAX_BYTES = 32U;
 
@@ -63,11 +70,31 @@ public:
     // A copy of the settings in effect.
     c5::DeviceSettings settings();
 
+    // True from UPDATE_BEGIN until the restart into the verified image: while
+    // the C5 waits for, receives or verifies it, and while it waits for REBOOT.
+    bool updating() const;
+
+    // Where the self-test capture of a baseline counts its records.
+    void set_record_probe(RecordProbe* probe);
+
+    // The update record as the supervisor keeps it, and whether this boot's
+    // self-test still runs; UPDATE_STATUS reports from it, and a change is
+    // sent as EVENT UPDATE_PROGRESS. Any task.
+    void set_update_state(const c5::UpdateRecord& record, bool self_testing);
+
+    // True while the self-test runs: capture, configuration and REBOOT_AG32
+    // are refused with UPDATE_ACTIVE.
+    bool self_testing() const {
+        return this->self_test_now.load();
+    }
+
     // ControlBackend.
     bool        submit(std::uint32_t token, std::uint8_t request_type, const std::uint8_t* body, std::size_t body_bytes) override;
     void        configure_device(const std::uint8_t* body, std::size_t body_bytes, c5::CommandResult& result) override;
     std::size_t status(std::uint8_t data_flags, std::uint8_t* out, std::size_t capacity) override;
     std::size_t device_info(std::uint8_t* out, std::size_t capacity) override;
+    void        update_begin(const std::uint8_t* body, std::size_t body_bytes, c5::CommandResult& result) override;
+    std::size_t update_status(std::uint8_t* out, std::size_t capacity) override;
     void        capture_state(std::uint8_t& state, std::uint16_t& epoch) override;
     std::uint8_t data_encryption() override;
     bool         discovery_enabled() override;
@@ -78,6 +105,7 @@ public:
     bool         supports_setup() override;
     void         enter_setup() override;
     void         factory_reset() override;
+    void         reboot() override;
 
 private:
     // One configure entry as parsed from the body.
@@ -90,6 +118,8 @@ private:
         const std::uint8_t* text = nullptr;
     };
 
+    static void on_update_progress(const c5::UpdateStatus& status, void* self);
+    std::size_t encode_update_status(std::uint8_t* out);
     static bool next_entry(const std::uint8_t*& cursor, const std::uint8_t* end, Entry& entry);
 
     // Settings lock held.
@@ -108,6 +138,9 @@ private:
     c5::UdpForwarder*  forwarder = nullptr;
     c5::SpiReceiver*   receiver = nullptr;
     c5::ControlServer* server = nullptr;
+    c5::OtaReceiver    ota;
+    RecordProbe*       probe = nullptr;
+    std::atomic<bool>  self_test_now { false };
 
     // Under mutex.
     SemaphoreHandle_t  mutex = nullptr;
@@ -127,16 +160,19 @@ private:
     char name[DEVICE_NAME_MAX_BYTES + 1U] = {};
 
     // Deferred actions, under mutex.
-    bool         policy_pending = false;
-    std::uint8_t policy_previous = 0U;
-    std::uint8_t policy_next = 0U;
-    bool         band_pending = false;
-    std::uint8_t band_next = 0U;
-    std::int64_t band_at_us = 0;
-    bool         restart_pending = false;
-    std::int64_t restart_at_us = 0;
-    bool         setup_pending = false;
-    std::int64_t setup_at_us = 0;
+    bool             policy_pending = false;
+    std::uint8_t     policy_previous = 0U;
+    std::uint8_t     policy_next = 0U;
+    bool             band_pending = false;
+    std::uint8_t     band_next = 0U;
+    std::int64_t     band_at_us = 0;
+    bool             restart_pending = false;
+    std::int64_t     restart_at_us = 0;
+    bool             reboot_pending = false;
+    std::int64_t     reboot_at_us = 0;
+    c5::UpdateRecord update_record {};
+    bool             setup_pending = false;
+    std::int64_t     setup_at_us = 0;
 };
 
 } // namespace app

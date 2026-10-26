@@ -12,7 +12,7 @@
 #include "udp_forwarder.hpp"
 #include "wifi_link.hpp"
 
-// facial_v2 C5 hw-test, stages 5 to 7 of the board bring-up (facial_v2_hdl
+// facial_v2 C5 hw-test, stages 5 to 7 of the board bring-up (hdl repo
 // docs/HW_TEST_BRINGUP.md): receives AG32 records over SPI QIO, exchanges
 // control frames over UART1 and prints a report every second on the console
 // (UART0 and USB Serial/JTAG). While a PC streams (stage 6), each record goes to

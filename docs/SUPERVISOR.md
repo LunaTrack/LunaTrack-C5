@@ -3,7 +3,7 @@
 The production C5 firmware runs a supervisor that brings the board up, decides
 when a fault is unrecoverable, and falls back to a setup mode or, as a last
 resort, to a blinking failure indication. The protocols it uses are in the
-facial_v2_hdl repository: `protocol/v2/CONTROL_UDP.md`,
+hdl repo: `protocol/v2/CONTROL_UDP.md`,
 `protocol/v2/CONFIG_PARAMS.md`, `protocol/uart/CONTROL_UART.md` and
 `docs/FIRMWARE_UPDATE.md`. The plan is `docs/PRODUCTION_FIRMWARE_PLAN.md`
 there.
@@ -40,6 +40,22 @@ there.
    enter `SETUP`. Otherwise start the station on the configured band.
 6. **RUN.** Once the station has an address, start the control server and
    discovery.
+7. **Self-test.** An image booted for the first time after an update (on
+   trial) runs the self-test of the hdl repo's `docs/FIRMWARE_UPDATE.md`
+   alongside steps 3 to 6, in `RUN` or in `SETUP`, and is either marked valid
+   or rolled back within 60 s. Meanwhile faults do not escalate to `SETUP`.
+   The 60 s healthy run only clears the crash-loop count; it no longer decides
+   whether an update stays.
+
+### External debug probe
+
+A probe on J1 clocks SWCLK; the C5 counts its edges with the pulse counter.
+While a probe was active within the last 10 s the AG32 manager leaves the
+AG32 alone: no reset, no `HELLO` that ends in a reset, no programming, and
+no fault for an AG32 that stopped answering. `DEVICE_INFO` shows it in its
+image flags. Ten seconds after the probe goes quiet, the next bring-up resets
+the AG32 and pairs it again, programming it back if the probe left other
+images.
 
 ## Faults
 
@@ -141,6 +157,7 @@ parser on the device), at most 512 bytes; a larger or malformed body gets
 | `GET /api/key` | | `{"key":"..."}` |
 | `POST /api/key` | `confirm=regenerate` | `{"key":"..."}`: the new key, saved; every session is revoked; the access point keeps the old password until the next start |
 | `GET /api/logs?cursor=N` | `cursor` from the previous `next`, absent for the oldest line kept | `{"next":N,"skipped":N,"lines":[{"seq","t":ms,"src":"C5"\|"AG32","level":0-3,"text"}]}`, at most 32 lines |
+| `POST /api/firmware` | Raw `application/octet-stream` body, the C5 `.bin` image (not form-encoded; exempt from the 512-byte form limit, streamed to the inactive OTA slot; no SHA-256 is sent because the access point is WPA2-protected) | `{"ok":true,"bytes":N}`; `400` (`image does not fit`, `invalid image`, `upload incomplete`), `409` (`upload running`, or `running firmware is on trial` while the running image has not passed its self-test: a restart rolls back, then the upload works), `500` (`flash error`). The new image boots after `POST /api/restart`, which first records the self-test baseline |
 | `POST /api/restart` | | `{"ok":true}`, then the restart into `BOOT` |
 | `POST /api/factory_reset` | `confirm=reset` | `{"ok":true}`, then the reset (the device key stays) and the restart |
 | any other path | | `302` to `http://lunatrack.local/` with a short HTML body (iOS ignores an empty redirect). This answers the connectivity probes of Android (`/generate_204`, `/gen_204`), Apple (`/hotspot-detect.html`, `/library/test/success.html`), Windows (`/connecttest.txt`, `/ncsi.txt`, `/redirect`) and Firefox (`/canonical.html`, `/success.txt`), so each opens its portal sheet. The connection is closed after a request with a body, since the body is left unread |
@@ -187,7 +204,8 @@ the data line, so driving it is safe.
 | State | Indication |
 | --- | --- |
 | Booting | blue, steady |
-| AG32 programming or firmware update | purple, pulsing |
+| AG32 programming, or a firmware update from `UPDATE_BEGIN` until the restart into the new image | purple, pulsing |
+| Updated image on trial | purple, breathing, from boot until the self-test passed or the rollback restarts; overrides booting, Wi-Fi connecting and setup mode, only AG32 programming keeps its purple pulse; never blanked by `STATUS_LED_CAPTURE_OFF` |
 | Wi-Fi connecting | blue, blinking |
 | Idle, no PC connected | green, breathing from dark to full brightness and back every 5 s |
 | PC connected, streaming | green |

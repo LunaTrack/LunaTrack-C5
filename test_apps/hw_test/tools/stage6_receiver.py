@@ -10,7 +10,7 @@ every second. Python standard library only.
 
     python test_apps/hw_test/tools/stage6_receiver.py [--c5 ADDRESS] [--seconds N] [--no-pattern]
 
-The record layout is facial_v2_hdl protocol/v2/DATA_RECORD.md; the STREAM
+The record layout is hdl repo protocol/v2/DATA_RECORD.md; the STREAM
 request is described in test_apps/hw_test/main/stream_server.hpp.
 """
 

@@ -94,6 +94,10 @@ Color frame(std::uint32_t now_ms) {
         return dark_for_capture ? Color {} : scale(GREEN, level * breath(now_ms) / 255U);
     case LedState::STREAMING:
         return dark_for_capture ? Color {} : scale(GREEN, level);
+    case LedState::TRIAL:
+        // Never blanked for capture: no PC can capture during a self-test, and
+        // the person updating must see that the device is not ready yet.
+        return scale(PURPLE, breath(now_ms));
     case LedState::SETUP:
         return scale(AMBER, pulse(now_ms, PULSE_PERIOD_MS));
     case LedState::FAILSAFE:
@@ -104,7 +108,7 @@ Color frame(std::uint32_t now_ms) {
 
 bool show(Color color) {
     // The SK6812 takes green, red, blue, most significant bit first.
-    const std::uint8_t     grb[3] = { color.green, color.red, color.blue };
+    const std::uint8_t    grb[3] = { color.green, color.red, color.blue };
     rmt_transmit_config_t config = {};
 
     config.loop_count = 0;

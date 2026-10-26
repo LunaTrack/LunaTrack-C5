@@ -9,7 +9,7 @@
 
 namespace hw_test {
 
-// Control link to the AG32 on UART1 (facial_v2_hdl protocol/uart/CONTROL_UART.md,
+// Control link to the AG32 on UART1 (hdl repo protocol/uart/CONTROL_UART.md,
 // UART control v2). The C5 is the requester: it sends HELLO and STATUS
 // alternately and prints the AG32's LOG and EVENT frames as they arrive.
 // CONFIGURE_CAPTURE requests from the PC (request_configure()) are forwarded one

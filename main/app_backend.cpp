@@ -1,9 +1,9 @@
 #include "app_backend.hpp"
 
-#include <esp_app_desc.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_mac.h>
+#include <esp_ota_ops.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 
@@ -11,8 +11,10 @@
 #include <cstring>
 
 #include "ag32_manager.hpp"
+#include "build_identity.hpp"
 #include "bytes.hpp"
 #include "control_server.hpp"
+#include "self_test.hpp"
 #include "spi_receiver.hpp"
 #include "status_led.hpp"
 #include "supervisor.hpp"
@@ -35,7 +37,7 @@ constexpr std::uint8_t TARGET_STRING = 0xFEU;
 constexpr std::uint8_t WILDCARD = 0xFFU;
 constexpr std::size_t  NUMERIC_ENTRY_BYTES = 6U;
 
-// Device parameters (facial_v2_hdl protocol/v2/CONFIG_PARAMS.md).
+// Device parameters (hdl repo protocol/v2/CONFIG_PARAMS.md).
 constexpr std::uint8_t PARAM_DATA_ENCRYPTION = 0x01U;
 constexpr std::uint8_t PARAM_LOG_FORWARD = 0x02U;
 constexpr std::uint8_t PARAM_LOG_LEVEL_C5 = 0x03U;
@@ -77,7 +79,7 @@ constexpr NumericParam NUMERIC_PARAMS[] = {
 // ACK is on the air first.
 constexpr std::int64_t DEFERRAL_US = 200 * 1000;
 
-// STATUS result (facial_v2_hdl protocol/v2/CONTROL_UDP.md) and the offsets of
+// STATUS result (hdl repo protocol/v2/CONTROL_UDP.md) and the offsets of
 // the UART STATUS result that feed it (protocol/uart/CONTROL_UART.md).
 constexpr std::size_t STATUS_RESULT_BYTES = 62U;
 constexpr std::size_t UART_RECORDS_SENT = 3U;
@@ -91,7 +93,7 @@ constexpr std::size_t UART_CONTROL_FORMAT_ERRORS = 35U;
 constexpr std::size_t UART_CAMERA_STATUS = 39U;
 
 // DEVICE_INFO: the fixed part, then three strings of at most 32 bytes.
-constexpr std::size_t DEVICE_INFO_MAX_BYTES = 29U + 3U * 33U;
+constexpr std::size_t DEVICE_INFO_MAX_BYTES = 29U + 3U * 33U + 1U;
 constexpr std::size_t VERSION_MAX_BYTES = 32U;
 
 const NumericParam* find_param(std::uint8_t param) {
@@ -219,7 +221,19 @@ bool valid_utf8(const std::uint8_t* text, std::size_t length) {
 void apply_c5_log_level(std::uint8_t level) {
     static constexpr esp_log_level_t LEVELS[] = { ESP_LOG_ERROR, ESP_LOG_WARN, ESP_LOG_INFO, ESP_LOG_DEBUG };
 
-    esp_log_level_set("*", LEVELS[level <= 3U ? level : 2U]);
+    const esp_log_level_t chosen = LEVELS[level <= 3U ? level : 2U];
+
+    esp_log_level_set("*", chosen);
+
+    // The Wi-Fi driver's own tags write most of the log at info level (each
+    // association, power-save and TWT step), which buries everything else.
+    // They show their warnings and errors, and everything only at debug; the
+    // C5's own wifi_link lines (address, state report) stay.
+    static constexpr const char* DRIVER_TAGS[]
+        = { "wifi", "wifi_init", "phy_init", "phy", "pp", "net80211", "esp_netif_handlers", "esp_netif_lwip" };
+    const esp_log_level_t driver = chosen >= ESP_LOG_DEBUG ? chosen : (chosen < ESP_LOG_WARN ? chosen : ESP_LOG_WARN);
+
+    for (const char* tag : DRIVER_TAGS) esp_log_level_set(tag, driver);
 }
 
 void default_device_name(char (&name)[DEVICE_NAME_MAX_BYTES + 1U]) {
@@ -249,6 +263,134 @@ void AppBackend::start(c5::ConfigStore&          store,
     this->mutex = xSemaphoreCreateMutex();
     configASSERT(this->mutex != nullptr);
     this->publish();
+    this->ota.start(on_update_progress, this);
+}
+
+bool AppBackend::updating() const {
+    // A verified image waits for the restart; the update is not over until then.
+    const c5::UpdateStatus status = this->ota.status();
+
+    return status.active() || status.state == c5::UpdateState::READY;
+}
+
+void AppBackend::on_update_progress(const c5::UpdateStatus&, void* self) {
+    auto* const  backend = static_cast<AppBackend*>(self);
+    std::uint8_t result[UPDATE_STATUS_RESULT_MAX_BYTES] = {};
+
+    backend->server->send_event(c5::EVENT_UPDATE_PROGRESS, result, backend->encode_update_status(result));
+}
+
+void AppBackend::set_record_probe(RecordProbe* probe) {
+    this->probe = probe;
+}
+
+void AppBackend::set_update_state(const c5::UpdateRecord& record, bool self_testing) {
+    xSemaphoreTake(this->mutex, portMAX_DELAY);
+    this->update_record = record;
+    xSemaphoreGive(this->mutex);
+    this->self_test_now.store(self_testing);
+
+    std::uint8_t result[UPDATE_STATUS_RESULT_MAX_BYTES] = {};
+
+    if (this->server->connected())
+        this->server->send_event(c5::EVENT_UPDATE_PROGRESS, result, this->encode_update_status(result));
+}
+
+// A transfer of this boot reports itself; otherwise the update record tells
+// how the last update ended, across the reboot into it and a rollback.
+std::size_t AppBackend::encode_update_status(std::uint8_t* out) {
+    c5::UpdateStatus status = this->ota.status();
+    std::uint8_t     detail = 0xFFU;
+    char             target[sizeof(c5::UpdateRecord::target)] = {};
+
+    if (status.state == c5::UpdateState::IDLE) {
+        xSemaphoreTake(this->mutex, portMAX_DELAY);
+        const c5::UpdateRecord record = this->update_record;
+        xSemaphoreGive(this->mutex);
+
+        std::memcpy(target, record.target, sizeof(target));
+        if (this->self_testing()) {
+            status.state = c5::UpdateState::SELF_TEST;
+        } else if (record.state == c5::UPDATE_RECORD_CONFIRMED) {
+            status.state = c5::UpdateState::CONFIRMED;
+        } else if (record.state == c5::UPDATE_RECORD_ROLLED_BACK) {
+            status.state = c5::UpdateState::ROLLED_BACK;
+            status.error = (c5::UpdateError) record.reason;
+            detail = record.detail;
+        } else {
+            target[0] = '\0';
+        }
+    }
+
+    std::uint8_t encoded[c5::UPDATE_STATUS_BYTES] = {};
+    std::size_t  length = sizeof(encoded);
+
+    status.encode(encoded);
+    std::memcpy(out, encoded, sizeof(encoded));
+    out[length++] = detail;
+
+    std::size_t target_bytes = std::strlen(target);
+
+    if (target_bytes > 32U) target_bytes = 32U;
+    out[length++] = (std::uint8_t) target_bytes;
+    std::memcpy(out + length, target, target_bytes);
+    return length + target_bytes;
+}
+
+void AppBackend::update_begin(const std::uint8_t* body, std::size_t body_bytes, c5::CommandResult& result) {
+    // The server checked the length: image_bytes, SHA-256, then the version.
+    if (body_bytes < 36U) {
+        result = c5::CommandResult::nack(c5::REASON_INVALID_PARAM, 0xFFU, "malformed UPDATE_BEGIN");
+        return;
+    }
+
+    const std::uint32_t image_bytes = read_le32(body);
+    std::uint8_t        sha256[32] = {};
+
+    std::memcpy(sha256, body + 4, sizeof(sha256));
+
+    // A cancel (image_bytes 0) is allowed in any capture state.
+    std::uint8_t  state = CAPTURE_STOPPED;
+    std::uint16_t epoch = 0U;
+
+    this->manager->capture_state(state, epoch);
+    if (image_bytes != 0U && (state != CAPTURE_STOPPED || this->manager->programming())) {
+        result = c5::CommandResult::nack(c5::REASON_INVALID_STATE, 0xFFU, "capture is not stopped");
+        return;
+    }
+
+    std::uint16_t      port = 0U;
+    std::uint8_t       token[c5::UPDATE_TOKEN_BYTES] = {};
+    const std::uint8_t reason = this->ota.begin(image_bytes, sha256, port, token);
+
+    if (reason != c5::REASON_OK) {
+        const char* text = reason == c5::REASON_UPDATE_ACTIVE   ? "an update is running"
+                           : reason == c5::REASON_INVALID_STATE ? "running image not confirmed yet"
+                           : reason == c5::REASON_INVALID_PARAM ? "image does not fit the update slot"
+                                                                : "update listener failed";
+
+        result = c5::CommandResult::nack(reason, 0xFFU, text);
+        return;
+    }
+
+    result = c5::CommandResult {};
+    if (image_bytes == 0U) return; // cancelled: an empty ACK
+
+    // A new update replaces the outcome of the last one.
+    xSemaphoreTake(this->mutex, portMAX_DELAY);
+    this->update_record = c5::UpdateRecord {};
+    xSemaphoreGive(this->mutex);
+    this->store->save_update(c5::UpdateRecord {});
+
+    write_le16(result.result, port);
+    std::memcpy(result.result + 2, token, sizeof(token));
+    result.result_bytes = 2U + sizeof(token);
+    std::memset(token, 0, sizeof(token));
+}
+
+std::size_t AppBackend::update_status(std::uint8_t* out, std::size_t capacity) {
+    if (capacity < UPDATE_STATUS_RESULT_MAX_BYTES) return 0U;
+    return this->encode_update_status(out);
 }
 
 void AppBackend::poll() {
@@ -274,6 +416,9 @@ void AppBackend::poll() {
     }
     restart = this->restart_pending && now_us >= this->restart_at_us;
     setup = this->setup_pending && now_us >= this->setup_at_us;
+
+    const bool reboot = this->reboot_pending && now_us >= this->reboot_at_us;
+
     xSemaphoreGive(this->mutex);
 
     // Outside the lock: these post to other tasks or block.
@@ -293,6 +438,14 @@ void AppBackend::poll() {
     }
 
     if (setup) restart_into_setup(0U);
+
+    if (reboot) {
+        // Into a waiting update: the old image first records what works now,
+        // the baseline the new image's self-test must match. Blocks a few
+        // seconds; this is the supervisor task.
+        record_baseline(*this->store, *this->manager, this->probe, true, this->wifi->connected());
+        esp_restart();
+    }
 }
 
 void AppBackend::set_fault_record(const c5::FaultRecord& record) {
@@ -321,10 +474,18 @@ bool AppBackend::submit(std::uint32_t token, std::uint8_t request_type, const st
                 const std::size_t offset = 2U + index * NUMERIC_ENTRY_BYTES;
 
                 if (offset + NUMERIC_ENTRY_BYTES > body_bytes) break;
-                if (body[offset] == PARAM_RAW_REG) return this->manager->deny(token);
+                if (body[offset] == PARAM_RAW_REG) return this->manager->deny(token, c5::REASON_DENIED);
             }
         }
     }
+
+    // The new image is written while capture is stopped; streaming would only
+    // slow it down, and a STOPPED AG32 is what UPDATE_BEGIN checked.
+    if ((request_type == c5::PC_START_CAPTURE || request_type == c5::PC_RESTART_CAPTURE) && this->ota.status().active())
+        return this->manager->deny(token, c5::REASON_UPDATE_ACTIVE);
+
+    // The self-test owns the AG32 and the capture until it decides.
+    if (this->self_testing()) return this->manager->deny(token, c5::REASON_UPDATE_ACTIVE);
 
     return this->manager->submit(token, request_type, body, body_bytes);
 }
@@ -747,9 +908,23 @@ std::size_t AppBackend::device_info(std::uint8_t* out, std::size_t capacity) {
         length += 1U + bytes;
     };
 
-    append_string(esp_app_get_description()->version);
+    append_string(firmware_identity());
     append_string(hello.version);
     append_string(this->name);
+
+    // Image flags (CONTROL_UDP.md): this image is on trial, an earlier image
+    // was rolled back, the AG32 was programmed this boot, an external probe
+    // is active.
+    esp_ota_img_states_t running_state = ESP_OTA_IMG_UNDEFINED;
+    std::uint8_t         flags = 0U;
+
+    if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &running_state) == ESP_OK
+        && running_state == ESP_OTA_IMG_PENDING_VERIFY)
+        flags |= 0x01U;
+    if (esp_ota_get_last_invalid_partition() != nullptr) flags |= 0x02U;
+    if (this->manager->programmed_this_boot()) flags |= 0x04U;
+    if (this->manager->debugger_active()) flags |= 0x08U;
+    out[length++] = flags;
     return length;
 }
 
@@ -792,6 +967,14 @@ void AppBackend::enter_setup() {
     xSemaphoreTake(this->mutex, portMAX_DELAY);
     this->setup_pending = true;
     this->setup_at_us = esp_timer_get_time() + DEFERRAL_US;
+    xSemaphoreGive(this->mutex);
+}
+
+void AppBackend::reboot() {
+    // The ACK is already out; the restart waits a little so it leaves the radio.
+    xSemaphoreTake(this->mutex, portMAX_DELAY);
+    this->reboot_pending = true;
+    this->reboot_at_us = esp_timer_get_time() + DEFERRAL_US;
     xSemaphoreGive(this->mutex);
 }
 

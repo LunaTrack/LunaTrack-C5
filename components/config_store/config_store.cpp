@@ -21,6 +21,7 @@ constexpr char KEY_DEVICE[] = "device";
 constexpr char KEY_SESSIONS[] = "sessions";
 constexpr char KEY_CAPTURE[] = "capture";
 constexpr char KEY_FAULT[] = "fault";
+constexpr char KEY_UPDATE[] = "update";
 
 // Each blob starts with its layout version; a blob of another version reads as
 // absent, so a firmware with a changed struct falls back to the defaults
@@ -29,9 +30,9 @@ constexpr std::uint8_t DEVICE_LAYOUT = 1U;
 constexpr std::uint8_t SESSIONS_LAYOUT = 1U;
 constexpr std::uint8_t CAPTURE_LAYOUT = 1U;
 constexpr std::uint8_t FAULT_LAYOUT = 1U;
+constexpr std::uint8_t UPDATE_LAYOUT = 1U;
 
-template <typename T>
-struct Versioned {
+template <typename T> struct Versioned {
     std::uint8_t layout;
     T            value;
 };
@@ -200,6 +201,20 @@ void ConfigStore::save_fault(const FaultRecord& record) {
     const Versioned<FaultRecord> stored { FAULT_LAYOUT, record };
 
     write_blob(this->handle, KEY_FAULT, &stored, sizeof(stored));
+}
+
+UpdateRecord ConfigStore::load_update() {
+    Versioned<UpdateRecord> stored {};
+
+    if (!read_blob(this->handle, KEY_UPDATE, &stored, sizeof(stored)) || stored.layout != UPDATE_LAYOUT) return UpdateRecord {};
+    stored.value.target[sizeof(stored.value.target) - 1U] = '\0';
+    return stored.value;
+}
+
+void ConfigStore::save_update(const UpdateRecord& record) {
+    const Versioned<UpdateRecord> stored { UPDATE_LAYOUT, record };
+
+    write_blob(this->handle, KEY_UPDATE, &stored, sizeof(stored));
 }
 
 void ConfigStore::factory_reset() {

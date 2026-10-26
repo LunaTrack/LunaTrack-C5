@@ -93,7 +93,10 @@ fieldset:disabled{opacity:.55}
 
 <section>
 <h2>Firmware</h2>
-<fieldset disabled><p class="small">Firmware upload arrives in a later update.</p><input type="file" aria-label="Firmware image"></fieldset>
+<div class="row t0"><input id="fw" type="file" accept=".bin" aria-label="Firmware image"><button id="fup" type="button" class="p">Upload</button></div>
+<div id="fres" class="small" role="status"></div>
+<div class="row" id="frow" hidden><button id="frestart" type="button" class="p">Restart now</button></div>
+<div id="ferr" class="err"></div>
 </section>
 
 <section>
@@ -329,6 +332,30 @@ function pollLogs(){
     if(atEnd)box.scrollTop=box.scrollHeight;
   },fail).then(function(){setTimeout(pollLogs,more?200:2000)});
 }
+
+// ---- Firmware ----
+$('fup').onclick=function(){
+  var f=$('fw').files[0];setErr('ferr',null);$('frow').hidden=true;
+  if(!f){setErr('ferr',{msg:'Choose a .bin file first.'});return}
+  var b=this,x=new XMLHttpRequest();
+  function end(t,e){b.disabled=false;$('fres').textContent=t;if(e)setErr('ferr',{msg:e})}
+  b.disabled=true;$('fres').textContent='Uploading 0%';
+  x.open('POST','/api/firmware');
+  x.setRequestHeader('Content-Type','application/octet-stream');
+  x.upload.onprogress=function(e){
+    if(e.lengthComputable)$('fres').textContent=(e.loaded<e.total?'Uploading ':'Verifying ')+Math.floor(e.loaded*100/e.total)+'%';
+  };
+  x.onload=function(){
+    var j=null;try{j=JSON.parse(x.responseText)}catch(e){}
+    if(x.status===200&&j&&j.ok){
+      end('Uploaded '+j.bytes+' bytes. The new firmware runs after a restart.');
+      $('frow').hidden=false;
+    }else end('',(j&&j.error)||('HTTP '+x.status));
+  };
+  x.onerror=function(){end('','Upload failed: connection lost.')};
+  x.send(f);
+};
+$('frestart').onclick=function(){$('arestart').click()};
 
 // ---- Actions ----
 $('arestart').onclick=function(){

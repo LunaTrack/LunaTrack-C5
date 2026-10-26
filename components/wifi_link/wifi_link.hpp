@@ -16,7 +16,7 @@ constexpr char SETUP_HOST[] = "lunatrack.local";
 constexpr char SETUP_URL[] = "http://lunatrack.local/";
 constexpr char SETUP_ADDRESS[] = "192.168.4.1";
 
-// Station band, as the device setting WIFI_BAND (facial_v2_hdl
+// Station band, as the device setting WIFI_BAND (hdl repo
 // protocol/v2/CONFIG_PARAMS.md).
 enum class WifiBand : std::uint8_t {
     FIVE_GHZ = 0U,

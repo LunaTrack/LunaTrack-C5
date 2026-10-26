@@ -5,7 +5,7 @@
 
 namespace c5 {
 
-// AG32 control v2 frames on UART1 (facial_v2_hdl protocol/uart/CONTROL_UART.md).
+// AG32 control v2 frames on UART1 (hdl repo protocol/uart/CONTROL_UART.md).
 // Decoded, a frame is
 //   0 version 2   1 type   2 transaction (u16)   4 payload length N (u16)
 //   6 payload     6+N CRC-16/CCITT-FALSE of bytes 0 to 5+N (u16)

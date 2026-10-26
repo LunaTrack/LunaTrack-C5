@@ -86,14 +86,12 @@ constexpr std::size_t MAX_CAPTURE_BODY_BYTES = 240U;
 
 // UPDATE_BEGIN: image_bytes, SHA-256, version.
 constexpr std::size_t UPDATE_BEGIN_FIXED_BYTES = 4U + 32U + 1U;
-constexpr std::size_t UPDATE_STATUS_BYTES = 10U;
 
 constexpr std::uint32_t DISCOVERY_PERIOD_MS = 1000U;
 constexpr std::uint32_t NONCE_LIFETIME_MS = 10000U;
 constexpr std::uint32_t PROBE_INTERVAL_MS = 100U;
 constexpr std::uint32_t CACHE_LIFETIME_MS = 10000U;
 constexpr std::uint32_t LIVENESS_MS = 5000U;
-constexpr std::uint32_t REBOOT_DELAY_US = 200000U;
 constexpr int           RECEIVE_TIMEOUT_MS = 20;
 
 // The backend promises one complete() per submit(). This is the safety net if
@@ -219,7 +217,6 @@ struct Server {
     ControlServerCounters* totals = nullptr;
     netconn*               control = nullptr;
     QueueHandle_t          posts = nullptr;
-    esp_timer_handle_t     reboot_timer = nullptr;
 
     std::uint8_t key[DEVICE_KEY_MAX_BYTES] = {};
     std::size_t  key_bytes = 0U;
@@ -289,10 +286,6 @@ bool same_endpoint(const ip_addr_t& a, std::uint16_t a_port, const ip_addr_t& b,
 const char* address_text(const ip_addr_t& address, char (&text)[48]) {
     if (ipaddr_ntoa_r(&address, text, (int) sizeof(text)) == nullptr) text[0] = '\0';
     return text;
-}
-
-void reboot_now(void*) {
-    esp_restart();
 }
 
 // --- Sending -----------------------------------------------------------------
@@ -1012,7 +1005,7 @@ void handle_device_action(std::uint32_t txid, const std::uint8_t* args, std::siz
     case ACTION_REBOOT:
         respond_ack(txid, PC_DEVICE_ACTION, nullptr, 0U);
         ESP_LOGI(TAG, "restarting on request");
-        if (server.reboot_timer != nullptr) esp_timer_start_once(server.reboot_timer, REBOOT_DELAY_US);
+        server.backend->reboot();
         break;
 
     case ACTION_REBOOT_AG32:
@@ -1079,14 +1072,18 @@ void dispatch(std::uint8_t type, std::uint32_t txid, const std::uint8_t* args, s
         break;
 
     case PC_UPDATE_STATUS:
-        // Firmware update does not exist yet: always idle.
-        std::memset(result, 0, UPDATE_STATUS_BYTES);
-        respond_ack(txid, type, result, UPDATE_STATUS_BYTES);
+        respond_ack(txid, type, result, server.backend->update_status(result, sizeof(result)));
         break;
 
-    case PC_UPDATE_BEGIN:
-        respond_nack(txid, type, REASON_UNSUPPORTED, NO_DETAIL, "firmware update not available");
+    case PC_UPDATE_BEGIN: {
+        if (refuse_if_busy(txid, type)) break;
+
+        CommandResult outcome;
+
+        server.backend->update_begin(args, args_bytes, outcome);
+        respond_result(txid, type, outcome);
         break;
+    }
 
     case PC_CONFIGURE_DEVICE: {
         if (!configure_framing_valid(args, args_bytes, true, detail)) {
@@ -1455,16 +1452,6 @@ void ControlServer::start(ConfigStore& store, ControlBackend& backend, UdpForwar
     esp_efuse_mac_get_default(server.device_id);
     server.session_count = store.load_sessions(server.sessions);
     if (server.session_count > MAX_SESSIONS) server.session_count = MAX_SESSIONS;
-
-    const esp_timer_create_args_t reboot_timer = {
-        .callback = reboot_now,
-        .arg = nullptr,
-        .dispatch_method = ESP_TIMER_TASK,
-        .name = "control_reboot",
-        .skip_unhandled_events = false,
-    };
-
-    ESP_ERROR_CHECK(esp_timer_create(&reboot_timer, &server.reboot_timer));
 
     server.posts = xQueueCreate(POST_QUEUE_LENGTH, sizeof(Post));
     ESP_ERROR_CHECK(server.posts != nullptr ? ESP_OK : ESP_ERR_NO_MEM);

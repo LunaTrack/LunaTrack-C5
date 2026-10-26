@@ -5,7 +5,7 @@
 
 namespace c5 {
 
-// PC control v2 request types and reason codes (facial_v2_hdl
+// PC control v2 request types and reason codes (hdl repo
 // protocol/v2/CONTROL_UDP.md) that the server and its backend share.
 constexpr std::uint8_t PC_STATUS = 0x02U;
 constexpr std::uint8_t PC_CONFIGURE_CAPTURE = 0x03U;
@@ -100,6 +100,14 @@ public:
     // DEVICE_INFO result bytes.
     virtual std::size_t device_info(std::uint8_t* out, std::size_t capacity) = 0;
 
+    // UPDATE_BEGIN (body after conn_id, length already checked: image_bytes,
+    // SHA-256, version), handled at once: the ACK result is the TCP port and
+    // the token, or a NACK.
+    virtual void update_begin(const std::uint8_t* body, std::size_t body_bytes, CommandResult& result) = 0;
+
+    // UPDATE_STATUS result bytes (10).
+    virtual std::size_t update_status(std::uint8_t* out, std::size_t capacity) = 0;
+
     // For PONG.
     virtual void capture_state(std::uint8_t& state, std::uint16_t& epoch) = 0;
 
@@ -123,6 +131,10 @@ public:
     virtual bool supports_setup() = 0;
     virtual void enter_setup() = 0;
     virtual void factory_reset() = 0;
+
+    // DEVICE_ACTION REBOOT, called after the ACK went out. The backend restarts
+    // shortly after, once it has recorded what a waiting update needs.
+    virtual void reboot() = 0;
 
 protected:
     ~ControlBackend() = default;

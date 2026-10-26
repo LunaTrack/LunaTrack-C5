@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Bench client for the facial_v2 PC-to-C5 control protocol v2.
 
-Plays the PC side of facial_v2_hdl protocol/v2 (CONTROL_UDP.md, CONFIG_PARAMS.md,
+Plays the PC side of hdl repo protocol/v2 (CONTROL_UDP.md, CONFIG_PARAMS.md,
 DATA_RECORD.md) so the C5 production firmware can be tested before the real PC
 application speaks v2. Needs Python 3 and the `cryptography` package.
 
@@ -140,13 +140,16 @@ RECORD_BYTES = RECORD_HEADER_BYTES + RECORD_PAYLOAD_BYTES
 RECORD_PLAIN_HEADER_BYTES = 14  # bytes 0-13 stay plaintext; the CRC and payload are encrypted
 RECORD_FLAG_ENCRYPTED = 0x0001
 RECV_BUFFER_BYTES = 4 * 1024 * 1024
+# Baseline, restart, AG32 programming and the self-test take well under this.
+UPDATE_OUTCOME_TIMEOUT_S = 180
 
 # --- Local files ---------------------------------------------------------------------------------
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SESSIONS_PATH = SCRIPT_DIR / ".fv2ctl_sessions.json"
-# The HDL repository is a sibling of this one; resolved from the script so no absolute path is needed.
-DEFAULT_VECTORS_DIR = SCRIPT_DIR / ".." / ".." / "facial_v2_hdl" / "protocol" / "v2"
+# The golden vectors live in the hdl repo's protocol/v2. Its location is named by the environment
+# variable FV2_PROTOCOL_DIR (or --vectors), so no layout of the two checkouts is assumed.
+PROTOCOL_DIR_VARIABLE = "FV2_PROTOCOL_DIR"
 CONTROL_VECTORS_NAME = "control_golden_vectors.json"
 RECORD_VECTORS_NAME = "golden_vectors.json"
 
@@ -365,15 +368,44 @@ def format_event(body):
     return f"EVENT {detail}"
 
 
-UPDATE_STATES = ("idle", "waiting for TCP", "receiving", "verifying", "ready", "failed")
+UPDATE_STATES = ("idle", "waiting for TCP", "receiving", "verifying", "ready", "failed", "self-test", "confirmed",
+                 "rolled back")
 UPDATE_ERRORS = ("none", "timeout", "wrong token", "wrong length", "SHA-256 mismatch", "invalid image",
-                 "flash error", "cancelled")
+                 "flash error", "cancelled", "AG32 images damaged", "AG32 programming failed", "AG32 not paired",
+                 "camera regression", "capture regression", "Wi-Fi regression", "self-test timeout",
+                 "reset during self-test")
+U_SELF_TEST, U_CONFIRMED, U_ROLLED_BACK = 6, 7, 8
+
+# ESP-IDF app image: a 24-byte image header and an 8-byte segment header, then esp_app_desc_t.
+APP_DESC_OFFSET = 32
+APP_DESC_MAGIC = 0xABCD5432
+
+
+def image_identity(image):
+    """The C5 identity the image will report: its version and 8 hex digits of its ELF SHA-256."""
+    magic, = struct.unpack_from("<I", image, APP_DESC_OFFSET)
+    if magic != APP_DESC_MAGIC:
+        raise Fv2Error("not an ESP-IDF application image (no app description)")
+    version = image[APP_DESC_OFFSET + 16:APP_DESC_OFFSET + 48].split(b"\0")[0].decode(errors="replace")
+    elf_sha256 = image[APP_DESC_OFFSET + 144:APP_DESC_OFFSET + 148]
+    return f"{version[:23]}.{elf_sha256.hex()}"
+
+
+def decode_update_status(data):
+    """state, received, total, error, detail, target (the extended fields default for a 10-byte result)."""
+    state, received, total, error = struct.unpack("<BIIB", data[:10])
+    detail = data[10] if len(data) > 10 else 0xFF
+    target, _ = read_str(data, 11) if len(data) > 11 else ("", 0)
+    return state, received, total, error, detail, target
 
 
 def format_update_status(data):
-    state, received, total, error = struct.unpack("<BIIB", data[:10])
-    return (f"{UPDATE_STATES[state] if state < len(UPDATE_STATES) else state} {received}/{total} bytes, "
+    state, received, total, error, detail, target = decode_update_status(data)
+    text = (f"{UPDATE_STATES[state] if state < len(UPDATE_STATES) else state} {received}/{total} bytes, "
             f"error {UPDATE_ERRORS[error] if error < len(UPDATE_ERRORS) else error}")
+    if detail != 0xFF:
+        text += f" (camera/stream {detail})"
+    return text + (f", image {target}" if target else "")
 
 
 def decode_nack(body):
@@ -730,12 +762,17 @@ def cmd_info(args):
      bitstream) = struct.unpack_from("<8sIBBHBI8s", result, 0)
     c5_version, offset = read_str(result, 29)
     ag32_version, offset = read_str(result, offset)
-    name, _ = read_str(result, offset)
+    name, offset = read_str(result, offset)
+    flags = result[offset] if offset < len(result) else 0
+    image = [text for bit, text in enumerate(("on trial (self-test)", "earlier image rolled back",
+                                              "AG32 programmed this boot", "external debug probe active"))
+             if flags >> bit & 1]
     print(f"device_id        {device_id.hex()}\nname             {name}\nC5 firmware      {c5_version}\n"
           f"AG32 firmware    {ag32_version}\nAG32 bitstream   {bitstream.hex()}\n"
           f"AG32 UART ctl    v{uart_version}, boot_id 0x{boot_id:08X}\nC5 uptime        {uptime} s\n"
           f"reset reason     {reset_reason}\n"
-          f"last fault       {fault} ({FAULT_CODES.get(fault, '?')}), {fault_count} since factory reset")
+          f"last fault       {fault} ({FAULT_CODES.get(fault, '?')}), {fault_count} since factory reset\n"
+          f"image            {', '.join(image) or 'confirmed'}")
 
 
 STATUS_FORMAT = "<BHB12I3BbBBI"  # offsets 0..61 of the STATUS result, no padding
@@ -824,6 +861,89 @@ def cmd_action(args):
         sessions = load_sessions()
         if sessions.pop(conn.device_hex, None):
             save_sessions(sessions)
+
+
+def cmd_update_status(args):
+    print(format_update_status(connect(args).result(T_UPDATE_STATUS)))
+
+
+def cmd_update(args):
+    """UPDATE_BEGIN, then the token and the image over TCP (CONTROL_UDP.md), then UPDATE_STATUS."""
+    image = Path(args.image).read_bytes()
+    digest = hashlib.sha256(image).digest()
+    if args.corrupt:
+        # The announced SHA-256 stays that of the real image, so the C5 must reject the upload. A byte in
+        # the middle, since the ESP image header is checked on the first write already.
+        middle = len(image) // 2
+        image = image[:middle] + bytes([image[middle] ^ 0xFF]) + image[middle + 1:]
+        print(f"sending the image with byte {middle} flipped")
+    version = Path(args.image).stem.encode()[:32]
+    conn = connect(args)
+    result = conn.result(T_UPDATE_BEGIN, struct.pack("<I", len(image)) + digest + bytes([len(version)]) + version)
+    port, token = struct.unpack_from("<H16s", result, 0)
+    print(f"UPDATE_BEGIN: ACK, TCP port {port}, {len(image)} bytes")
+
+    started = time.monotonic()
+    try:
+        with socket.create_connection((conn.addr[0], port), timeout=30) as stream:
+            stream.sendall(token)
+            for offset in range(0, len(image), 16384):
+                stream.sendall(image[offset:offset + 16384])
+                print(f"\rsent {offset + min(16384, len(image) - offset)}/{len(image)} bytes", end="", flush=True)
+            stream.shutdown(socket.SHUT_WR)
+            print(f"\nwaiting for the C5 to verify ({time.monotonic() - started:.1f} s so far)")
+            # The C5 closes the connection after the check.
+            while stream.recv(1):
+                pass
+    except OSError as error:
+        # The C5 drops the stream when it gives up; UPDATE_STATUS says why.
+        print(f"\nTCP stream ended early: {error}")
+
+    end = time.monotonic() + 10
+    while True:
+        status = conn.result(T_UPDATE_STATUS)
+        if status[0] not in (1, 2, 3) or time.monotonic() > end:
+            break
+        time.sleep(0.2)
+    print(f"UPDATE_STATUS: {format_update_status(status)} after {time.monotonic() - started:.1f} s")
+    if status[0] != 4:
+        return 1
+    if not args.reboot:
+        return 0
+    conn.result(T_DEVICE_ACTION, bytes([A_REBOOT]))
+    print("reboot: ACK; the old image records its baseline, then the new one runs its self-test")
+    return follow_update(args, image_identity(image))
+
+
+def follow_update(args, expected):
+    """After REBOOT: reconnect and poll UPDATE_STATUS until the update is confirmed or rolled back."""
+    started = time.monotonic()
+    deadline = started + UPDATE_OUTCOME_TIMEOUT_S
+    time.sleep(5)  # baseline and restart
+    last = None
+    while time.monotonic() < deadline:
+        try:
+            conn = connect(args)
+            while time.monotonic() < deadline:
+                status = conn.result(T_UPDATE_STATUS)
+                state, _, _, error, _, target = decode_update_status(status)
+                text = format_update_status(status)
+                if text != last:
+                    print(f"[{time.monotonic() - started:5.1f} s] UPDATE_STATUS: {text}")
+                    last = text
+                if state == U_CONFIRMED and target == expected:
+                    print(f"update confirmed: {expected}")
+                    return 0
+                if state == U_ROLLED_BACK and target == expected:
+                    print(f"update rolled back: {UPDATE_ERRORS[error] if error < len(UPDATE_ERRORS) else error}")
+                    return 1
+                time.sleep(1)
+        except Fv2Error as error:
+            # The device restarts once more on a rollback; the connection drops meanwhile.
+            print(f"[{time.monotonic() - started:5.1f} s] waiting for the device: {error}")
+            time.sleep(2)
+    print(f"no outcome for {expected} within {UPDATE_OUTCOME_TIMEOUT_S} s")
+    return 1
 
 
 def cmd_logs(args):
@@ -1062,7 +1182,10 @@ class SelfTest:
 
 
 def run_selftest(vectors_arg):
-    path = Path(vectors_arg) if vectors_arg else DEFAULT_VECTORS_DIR
+    if not vectors_arg and not os.environ.get(PROTOCOL_DIR_VARIABLE):
+        print(f"--selftest needs --vectors or {PROTOCOL_DIR_VARIABLE} (the hdl repo's protocol/v2)", file=sys.stderr)
+        return 2
+    path = Path(vectors_arg or os.environ[PROTOCOL_DIR_VARIABLE])
     control_path = path / CONTROL_VECTORS_NAME if path.is_dir() else path
     try:
         vectors = json.loads(control_path.read_text(encoding="utf-8"))
@@ -1191,6 +1314,11 @@ def build_parser():
     p = command("action", cmd_action, "DEVICE_ACTION")
     p.add_argument("action", choices=ACTIONS)
     p.add_argument("--yes", action="store_true", help="skip the factory-reset prompt")
+    p = command("update", cmd_update, "send a C5 application image (UPDATE_BEGIN and TCP)")
+    p.add_argument("image", help="the C5 build's facial_v2.bin")
+    p.add_argument("--reboot", action="store_true", help="DEVICE_ACTION REBOOT once the image is ready")
+    p.add_argument("--corrupt", action="store_true", help="flip one byte; the C5 must reject it")
+    command("update-status", cmd_update_status, "UPDATE_STATUS")
     p = command("logs", cmd_logs, "stay connected and print LOG / EVENT")
     p.add_argument("--seconds", type=float, default=0.0, help="0 = until Ctrl-C")
     p = command("stream", cmd_stream, "receive camera data records")

@@ -5,7 +5,7 @@
 
 namespace c5::fv2_crypto {
 
-// The control v2 keys and trailers (facial_v2_hdl protocol/v2/CONTROL_UDP.md,
+// The control v2 keys and trailers (hdl repo protocol/v2/CONTROL_UDP.md,
 // "Keys and trailers"), all HMAC-SHA256 with an ASCII label in front:
 //
 //   session_key = HMAC(key,         "FV2SK" || device_id || session_id)

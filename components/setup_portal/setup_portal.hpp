@@ -17,7 +17,7 @@ struct SetupStatus {
     std::uint32_t boots = 0U; // boots without a healthy run
     std::int32_t  reset_reason = 0;
     std::uint32_t timeout_s = 0U; // until the restart into RUN; 0 when setup mode does not time out
-    char          c5_version[32] = {};
+    char          c5_version[33] = {};
 
     bool         ag32_ready = false;
     char         ag32_version[33] = {};

@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "bytes.hpp"
+#include "ag32_images.hpp"
 #include "control_server.hpp"
 #include "log_ring.hpp"
 
@@ -24,7 +25,7 @@ constexpr UBaseType_t   WORKER_PRIORITY = 5U;
 constexpr UBaseType_t   NOTICE_DEPTH = 16U;
 constexpr UBaseType_t   COMMAND_DEPTH = 4U;
 
-// UART reply timeouts (facial_v2_hdl protocol/uart/CONTROL_UART.md); the link
+// UART reply timeouts (hdl repo protocol/uart/CONTROL_UART.md); the link
 // retransmits up to three times on its own.
 constexpr std::uint32_t QUERY_TIMEOUT_MS = 100U;
 constexpr std::uint32_t COMMAND_TIMEOUT_MS = 1000U;
@@ -34,6 +35,13 @@ constexpr std::uint32_t COMMAND_TIMEOUT_MS = 1000U;
 constexpr std::uint32_t BOOTED_TIMEOUT_MS = 5000U;
 constexpr std::uint32_t BRING_UP_ATTEMPTS = 3U;
 constexpr std::int64_t  BRING_UP_RETRY_US = 10 * 1000 * 1000;
+
+// While an external probe is active the bring-up waits; checked every second,
+// so supervision resumes soon after the probe's 10 s of quiet.
+constexpr std::int64_t PROBE_RETRY_US = 1000 * 1000;
+
+// SWD programming runs per bring-up before the fault "AG32 programming failed".
+constexpr std::uint32_t PROGRAM_ATTEMPTS = 2U;
 
 // STATUS every 250 ms while a PC watches the counters, every second otherwise;
 // three unanswered polls in a row mean the AG32 hangs.
@@ -73,6 +81,7 @@ constexpr std::uint8_t CAMERA_CONFIGURED = 0x02U;
 constexpr std::uint8_t CAMERA_FAULTED = 0x04U;
 
 constexpr std::uint8_t FAULT_AG32_UNREACHABLE = 3U;
+constexpr std::uint8_t FAULT_AG32_PROGRAMMING = 4U;
 constexpr std::uint8_t FAULT_CAMERA = 5U;
 constexpr std::uint8_t FAULT_CAPTURE_LOOP = 6U;
 
@@ -121,7 +130,10 @@ void Ag32Manager::start(c5::ConfigStore& store, c5::ControlServer* server, std::
     this->log_level = log_level;
     this->record_fault = record_fault;
 
+    this->probe_monitor.start();
     this->notices = xQueueCreate(NOTICE_DEPTH, sizeof(Notice));
+    this->self_test_done = xSemaphoreCreateBinary();
+    configASSERT(this->self_test_done != nullptr);
     this->commands = xQueueCreate(COMMAND_DEPTH, sizeof(Command));
     configASSERT(this->notices != nullptr && this->commands != nullptr);
 
@@ -153,13 +165,13 @@ bool Ag32Manager::submit(std::uint32_t token, std::uint8_t request_type, const s
     return true;
 }
 
-bool Ag32Manager::deny(std::uint32_t token) {
+bool Ag32Manager::deny(std::uint32_t token, std::uint8_t reason) {
     Command posted;
 
     posted.token = token;
     posted.generation = (std::uint16_t) (token >> 16U);
     posted.request_type = 0U;
-    posted.reason = c5::REASON_DENIED;
+    posted.reason = reason;
     posted.detail = 0xFFU; // an entry index is only for INVALID_PARAM, INVALID_STATE and FAILED
 
     if (xQueueSend(this->commands, &posted, 0) != pdTRUE) return false;
@@ -202,6 +214,112 @@ bool Ag32Manager::ready() const {
 bool Ag32Manager::first_bring_up_done() const {
     portENTER_CRITICAL(&this->lock);
     const bool value = this->first_done;
+    portEXIT_CRITICAL(&this->lock);
+    return value;
+}
+
+bool Ag32Manager::programming() const {
+    portENTER_CRITICAL(&this->lock);
+    const bool value = this->is_programming;
+    portEXIT_CRITICAL(&this->lock);
+    return value;
+}
+
+Ag32SelfTest Ag32Manager::self_test(RecordProbe* probe, std::uint32_t capture_ms, std::uint32_t timeout_ms) {
+    Ag32SelfTest result;
+
+    xSemaphoreTake(this->self_test_done, 0); // drop a give left by a request that timed out
+
+    portENTER_CRITICAL(&this->lock);
+    this->self_test_probe = probe;
+    this->self_test_capture_ms = capture_ms;
+    this->self_test_pending = true;
+    portEXIT_CRITICAL(&this->lock);
+    xTaskNotifyGive(this->worker);
+
+    if (xSemaphoreTake(this->self_test_done, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
+        portENTER_CRITICAL(&this->lock);
+        this->self_test_pending = false;
+        portEXIT_CRITICAL(&this->lock);
+        ESP_LOGW(TAG, "self-test: no answer from the AG32 worker in %u ms", (unsigned) timeout_ms);
+        return result;
+    }
+
+    portENTER_CRITICAL(&this->lock);
+    result = this->self_test_result;
+    portEXIT_CRITICAL(&this->lock);
+    return result;
+}
+
+void Ag32Manager::serve_self_test() {
+    portENTER_CRITICAL(&this->lock);
+    const bool          pending = this->self_test_pending;
+    RecordProbe* const  probe = this->self_test_probe;
+    const std::uint32_t capture_ms = this->self_test_capture_ms;
+    this->self_test_pending = false;
+    portEXIT_CRITICAL(&this->lock);
+
+    if (!pending) return;
+
+    Ag32SelfTest  result;
+    const bool    up = this->ready();
+    HelloInfo     hello = this->hello();
+    std::uint8_t  state = CAPTURE_STOPPED;
+    std::uint16_t epoch = 0U;
+
+    result.answered = true;
+    result.images_intact = this->images_intact;
+    result.paired = up && hello.valid && this->paired(hello);
+    result.programming_failed = this->totals.failed_programs > 0U && !this->programmed_this_boot();
+    for (std::size_t camera = 0U; camera < 3U; camera++)
+        result.camera_ok[camera] = up && camera_healthy(hello.camera_status[camera]);
+
+    // The capture runs only when nobody else uses it: a PC's capture is never
+    // interrupted, and then this check is simply not made.
+    this->capture_state(state, epoch);
+    if (up && probe != nullptr && state == CAPTURE_STOPPED) {
+        std::uint8_t reason = c5::REASON_OK;
+        std::uint8_t detail = 0xFFU;
+
+        if (this->capture_command(c5::CONTROL_START_CAPTURE, epoch, reason, detail)) {
+            probe->begin();
+            vTaskDelay(pdMS_TO_TICKS(capture_ms));
+            probe->end(result.valid_records);
+            result.capture_ran = true;
+        } else {
+            ESP_LOGW(TAG, "self-test: START_CAPTURE refused (reason %u, detail %u)", (unsigned) reason, (unsigned) detail);
+            result.capture_ran = true; // no records counted: every stream fails
+        }
+        // A fault during the capture or its stop stays latched, which is as
+        // stopped as STOPPED; the next START clears it with a RESTART.
+        if (!this->capture_command(c5::CONTROL_STOP_CAPTURE, epoch, reason, detail)) {
+            if (reason == c5::REASON_FAILED && detail != 0xFFU)
+                ESP_LOGI(TAG, "self-test: capture ended in fault %u, latched until the next START", (unsigned) detail);
+            else ESP_LOGW(TAG, "self-test: STOP_CAPTURE failed (reason %u)", (unsigned) reason);
+        }
+    }
+
+    ESP_LOGI(TAG,
+             "self-test: images %s, paired %s, cameras %u%u%u, capture %s, records %u/%u/%u",
+             result.images_intact ? "ok" : "damaged",
+             result.paired ? "yes" : "no",
+             (unsigned) result.camera_ok[0],
+             (unsigned) result.camera_ok[1],
+             (unsigned) result.camera_ok[2],
+             result.capture_ran ? "ran" : "skipped",
+             (unsigned) result.valid_records[0],
+             (unsigned) result.valid_records[1],
+             (unsigned) result.valid_records[2]);
+
+    portENTER_CRITICAL(&this->lock);
+    this->self_test_result = result;
+    portEXIT_CRITICAL(&this->lock);
+    xSemaphoreGive(this->self_test_done);
+}
+
+bool Ag32Manager::programmed_this_boot() const {
+    portENTER_CRITICAL(&this->lock);
+    const bool value = this->programmed;
     portEXIT_CRITICAL(&this->lock);
     return value;
 }
@@ -272,6 +390,11 @@ void Ag32Manager::worker_task(void* self) {
 void Ag32Manager::run() {
     this->link.start(on_unsolicited, this);
 
+    // A damaged application image must not program the AG32. It is still
+    // driven as it is; the image never becomes valid, so a restart rolls back.
+    this->images_intact = c5::ag32_images_intact();
+    if (!this->images_intact) ESP_LOGE(TAG, "embedded AG32 images are damaged, the AG32 will not be programmed");
+
     // The first bring-up resets the AG32, so its state is known whatever ran
     // before this boot.
     this->bring_up(true);
@@ -283,6 +406,10 @@ void Ag32Manager::run() {
 
         ulTaskNotifyTake(pdTRUE, ticks_until(wake_us));
         this->drain_notices();
+
+        // Served here and not from drain_notices(), which also runs inside a
+        // bring-up: the self-test capture must not interleave with one.
+        this->serve_self_test();
 
         if (!this->ready()) {
             if (esp_timer_get_time() >= this->retry_at_us && this->bring_up(true)) this->announce_reboot();
@@ -352,7 +479,7 @@ void Ag32Manager::handle_notice(const Notice& notice) {
 
         // Nobody receives the records any more; the AG32 would otherwise keep
         // the IR LEDs on and fill the SPI link for nothing.
-        if (this->ready() && state != CAPTURE_STOPPED) {
+        if (this->ready() && state != CAPTURE_STOPPED && state != CAPTURE_FAULT) {
             ESP_LOGI(TAG, "connection ended, stopping capture");
             if (!this->capture_command(c5::CONTROL_STOP_CAPTURE, epoch, reason, detail))
                 ESP_LOGW(TAG, "STOP_CAPTURE failed: reason %u, detail %u", (unsigned) reason, (unsigned) detail);
@@ -562,30 +689,13 @@ void Ag32Manager::execute(const Command& command) {
     if (started) this->epoch_started(epoch);
 }
 
-bool Ag32Manager::bring_up(bool reset) {
-    // The new boot starts its epochs again, so the stream's counter blocks would
-    // repeat under the connection's data key: an encrypted connection ends
-    // before the AG32 is touched. A plaintext one lives on and learns of the
-    // reboot from the event.
-    if (this->server != nullptr && this->server->connected() && this->server->encrypted())
-        this->server->end_connection("AG32 rebooted");
+// HELLO with up to BRING_UP_ATTEMPTS resets; true once the AG32 answered.
+// cameras_ok tells whether all three cameras came up in the last answer.
+bool Ag32Manager::contact(bool reset, HelloInfo& hello, bool& cameras_ok) {
+    bool answered = false;
 
-    portENTER_CRITICAL(&this->lock);
-    this->is_ready = false;
-    this->status_valid = false;
-    portEXIT_CRITICAL(&this->lock);
-
-    // A restarted AG32 is STOPPED; the PC learns it from AG32_REBOOTED and
-    // starts again.
-    this->capture_wanted = false;
-    this->missed_polls = 0U;
-
-    HelloInfo   hello;
-    bool        answered = false;
-    bool        cameras_ok = false;
-    std::size_t attempt = 0U;
-
-    for (attempt = 1U; attempt <= BRING_UP_ATTEMPTS; attempt++) {
+    cameras_ok = false;
+    for (std::size_t attempt = 1U; attempt <= BRING_UP_ATTEMPTS; attempt++) {
         if (reset || attempt > 1U) {
             // A BOOTED still queued from before the reset must not count.
             this->drain_notices();
@@ -619,6 +729,128 @@ bool Ag32Manager::bring_up(bool reset) {
         if (cameras_ok || attempt == BRING_UP_ATTEMPTS) break;
     }
 
+    return answered;
+}
+
+// The AG32 runs the embedded images: the firmware version and the bitstream
+// SHA-256 prefix in HELLO equal the manifest.
+bool Ag32Manager::paired(const HelloInfo& hello) const {
+    const c5::Ag32Images& images = c5::ag32_images();
+
+    return std::strcmp(hello.version, images.firmware_version) == 0
+           && std::memcmp(hello.bitstream, images.bitstream.sha256, sizeof(hello.bitstream)) == 0;
+}
+
+bool Ag32Manager::program_ag32() {
+    const c5::Ag32Images& images = c5::ag32_images();
+
+    // The bitstream goes first and the firmware last, so an interrupted run
+    // leaves an AG32 without firmware, which fails HELLO and is programmed
+    // again at the next bring-up.
+    const c5::Ag32Region loader { images.loader.address, images.loader.data, images.loader.bytes };
+    const c5::Ag32Region regions[] = {
+        { images.bitstream.address, images.bitstream.data, images.bitstream.bytes },
+        { images.firmware.address, images.firmware.data, images.firmware.bytes },
+    };
+
+    ESP_LOGW(TAG, "programming the AG32 with firmware %s over SWD", images.firmware_version);
+
+    portENTER_CRITICAL(&this->lock);
+    this->is_programming = true;
+    portEXIT_CRITICAL(&this->lock);
+
+    // The programmer's own clock on SWCLK is not a probe.
+    this->probe_monitor.pause();
+    const c5::ProgramReport report = this->programmer.program(loader, regions, 2U, images.bitstream.address, nullptr, nullptr);
+    this->probe_monitor.resume();
+
+    portENTER_CRITICAL(&this->lock);
+    this->is_programming = false;
+    if (report.error == c5::ProgramError::NONE) this->programmed = true;
+    portEXIT_CRITICAL(&this->lock);
+
+    this->totals.programs++;
+    if (report.error != c5::ProgramError::NONE) {
+        this->totals.failed_programs++;
+        return false;
+    }
+    return true;
+}
+
+bool Ag32Manager::bring_up(bool reset) {
+    // An external probe owns the AG32 while it is active: no reset, no HELLO
+    // retries that end in a reset, no programming. A halted AG32 does not
+    // answer, which would otherwise look like a hang.
+    if (this->probe_monitor.active()) {
+        portENTER_CRITICAL(&this->lock);
+        this->is_ready = false;
+        this->status_valid = false;
+        this->first_done = true;
+        portEXIT_CRITICAL(&this->lock);
+        this->retry_at_us = esp_timer_get_time() + PROBE_RETRY_US;
+        return false;
+    }
+
+    // The new boot starts its epochs again, so the stream's counter blocks would
+    // repeat under the connection's data key: an encrypted connection ends
+    // before the AG32 is touched. A plaintext one lives on and learns of the
+    // reboot from the event.
+    if (this->server != nullptr && this->server->connected() && this->server->encrypted())
+        this->server->end_connection("AG32 rebooted");
+
+    portENTER_CRITICAL(&this->lock);
+    this->is_ready = false;
+    this->status_valid = false;
+    portEXIT_CRITICAL(&this->lock);
+
+    // A restarted AG32 is STOPPED; the PC learns it from AG32_REBOOTED and
+    // starts again.
+    this->capture_wanted = false;
+    this->missed_polls = 0U;
+
+    HelloInfo hello;
+    bool      cameras_ok = false;
+    bool      answered = this->contact(reset, hello, cameras_ok);
+
+    // The AG32 must run the images this application carries
+    // (hdl repo docs/FIRMWARE_UPDATE.md, "Boot sequence"). A silent AG32
+    // or one with other images is programmed over SWD, twice at most; the
+    // programmer's nRST pulse then boots the new images and HELLO must match.
+    if (this->images_intact && (!answered || !this->paired(hello))) {
+        bool flashed = false;
+
+        if (answered)
+            ESP_LOGW(TAG,
+                     "the AG32 runs firmware %s, bitstream %02X%02X%02X%02X; this image carries %s, %02X%02X%02X%02X",
+                     hello.version,
+                     (unsigned) hello.bitstream[0],
+                     (unsigned) hello.bitstream[1],
+                     (unsigned) hello.bitstream[2],
+                     (unsigned) hello.bitstream[3],
+                     c5::ag32_images().firmware_version,
+                     (unsigned) c5::ag32_images().bitstream.sha256[0],
+                     (unsigned) c5::ag32_images().bitstream.sha256[1],
+                     (unsigned) c5::ag32_images().bitstream.sha256[2],
+                     (unsigned) c5::ag32_images().bitstream.sha256[3]);
+        else ESP_LOGW(TAG, "the AG32 does not answer HELLO");
+
+        for (std::uint32_t attempt = 1U; attempt <= PROGRAM_ATTEMPTS && !flashed; attempt++) flashed = this->program_ag32();
+
+        if (flashed) answered = this->contact(true, hello, cameras_ok);
+        if (!flashed || (answered && !this->paired(hello))) {
+            if (flashed) ESP_LOGE(TAG, "the AG32 still reports other images after programming");
+            this->totals.bring_ups++;
+            this->totals.failed_bring_ups++;
+            this->retry_at_us = esp_timer_get_time() + BRING_UP_RETRY_US;
+            if (this->record_fault != nullptr) this->record_fault(FAULT_AG32_PROGRAMMING);
+
+            portENTER_CRITICAL(&this->lock);
+            this->first_done = true;
+            portEXIT_CRITICAL(&this->lock);
+            return false;
+        }
+    }
+
     this->totals.bring_ups++;
 
     if (!answered) {
@@ -634,8 +866,6 @@ bool Ag32Manager::bring_up(bool reset) {
     }
 
     if (!cameras_ok) {
-        // Setup mode follows in M4; until then the AG32 stays usable for
-        // diagnosis and the PC sees the camera status.
         ESP_LOGE(TAG, "a camera is still not ready after %u AG32 resets", (unsigned) BRING_UP_ATTEMPTS);
         if (this->record_fault != nullptr) this->record_fault(FAULT_CAMERA);
     }
@@ -867,9 +1097,10 @@ void Ag32Manager::stop_unwanted_capture() {
     this->capture_state(state, epoch);
 
     // Capture runs for a connected PC that started it, and for nobody else: the
-    // IR LEDs and the SPI link would work for nothing. A latched fault nobody
-    // wants is cleared by the same STOP.
-    const bool active = state == CAPTURE_STARTING || state == CAPTURE_RUNNING || state == CAPTURE_FAULT;
+    // IR LEDs and the SPI link would work for nothing. A latched FAULT is
+    // already stopped, and STOP cannot clear it (only RESTART can, which the
+    // next START becomes), so it is left alone.
+    const bool active = state == CAPTURE_STARTING || state == CAPTURE_RUNNING;
     const bool wanted = this->server != nullptr && this->server->connected() && this->capture_wanted;
 
     if (!active || wanted) {

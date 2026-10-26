@@ -5,7 +5,7 @@
 namespace c5 {
 
 // ESP32-C5 pins on the facial_v2 main PCB (KiCad netlist of eda/main_pcb.kicad_sch
-// in the facial_v2_hdl repository). The SPI pins are the SPI2 IO_MUX pins.
+// in the hdl repo). The SPI pins are the SPI2 IO_MUX pins.
 //
 // GPIO0 and GPIO1 (AG32 SWDIO and SWCLK) belong to the AG32 debug port and stay
 // high-impedance. GPIO9 (AG32_nRST) is high-impedance too, except for the reset

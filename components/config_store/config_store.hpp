@@ -5,7 +5,7 @@
 
 namespace c5 {
 
-// Device settings of the CONFIGURE_DEVICE domain (facial_v2_hdl
+// Device settings of the CONFIGURE_DEVICE domain (hdl repo
 // protocol/v2/CONFIG_PARAMS.md), with their factory defaults. DEVICE_NAME is
 // empty for the default, facial-v2-XXXX from the device_id.
 struct DeviceSettings {
@@ -37,6 +37,33 @@ struct FaultRecord {
     std::uint8_t  last_code = 0U;
     std::uint16_t total = 0U;
     std::uint32_t uptime_s = 0U;
+};
+
+// What one self-test found (hdl repo docs/FIRMWARE_UPDATE.md, "Self-test"):
+// a bit per check in tested and passed. format 0 means no result; a result of
+// another format than the reader's counts as none.
+struct SelfTestResult {
+    std::uint8_t  format = 0U;
+    std::uint16_t tested = 0U;
+    std::uint16_t passed = 0U;
+};
+
+// The state of the last C5 update, which survives the reboot into it and a
+// rollback out of it, so the PC can learn how the update ended.
+struct UpdateRecord {
+    std::uint8_t   state = 0U;      // UpdateRecordState
+    std::uint8_t   reason = 0U;     // the UPDATE_STATUS error of a rollback
+    std::uint8_t   detail = 0xFFU;  // the camera or stream of a regression
+    char           target[33] = {}; // the C5 identity of the updated image
+    SelfTestResult baseline {};     // the old image's self-test before the reboot
+    SelfTestResult result {};       // the new image's self-test
+};
+
+enum UpdateRecordState : std::uint8_t {
+    UPDATE_RECORD_NONE = 0U,
+    UPDATE_RECORD_SELF_TEST = 1U, // rebooted into the image, self-test not finished
+    UPDATE_RECORD_CONFIRMED = 2U,
+    UPDATE_RECORD_ROLLED_BACK = 3U,
 };
 
 // One saved capture parameter, pushed to the AG32 after each of its boots.
@@ -86,6 +113,9 @@ public:
 
     FaultRecord load_fault();
     void        save_fault(const FaultRecord& record);
+
+    UpdateRecord load_update();
+    void         save_update(const UpdateRecord& record);
 
     // Erases the Wi-Fi credentials, sessions, settings, capture profile and
     // fault record. The device key stays.

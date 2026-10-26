@@ -11,7 +11,7 @@ struct netconn;
 namespace hw_test {
 
 // Stage 6 and 7 control of the PC stream. Discovery uses the control v2
-// DISCOVERY datagram (facial_v2_hdl protocol/v2/CONTROL_UDP.md), broadcast
+// DISCOVERY datagram (hdl repo protocol/v2/CONTROL_UDP.md), broadcast
 // every second to port 47530 while no PC streams. The handshake and session
 // control of v2 are not implemented here; a PC asks for the records with the
 // hw-test STREAM request instead:

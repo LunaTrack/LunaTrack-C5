@@ -5,7 +5,7 @@
 namespace c5::device_key {
 
 // The device key authenticates PC pairing and is the setup access point's
-// WPA2 passphrase (facial_v2_hdl protocol/v2/CONTROL_UDP.md, Device key).
+// WPA2 passphrase (hdl repo protocol/v2/CONTROL_UDP.md, Device key).
 constexpr std::size_t MIN_BYTES = 16U;
 constexpr std::size_t MAX_BYTES = 63U;
 

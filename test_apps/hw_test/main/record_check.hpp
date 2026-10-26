@@ -5,7 +5,7 @@
 
 namespace hw_test {
 
-// v2 data record from the AG32 (facial_v2_hdl protocol/v2/DATA_RECORD.md): an
+// v2 data record from the AG32 (hdl repo protocol/v2/DATA_RECORD.md): an
 // 18-byte header and a 1,400-byte payload, all little-endian.
 //   0  magic 0xC532     2  version 2      3  stream 0-2     4  capture epoch
 //   6  flags, zero      8  sequence       12 payload bytes  14 CRC-32 of 0-13 + payload

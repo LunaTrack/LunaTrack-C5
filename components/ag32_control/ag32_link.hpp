@@ -18,7 +18,7 @@ struct Ag32LinkCounters {
 };
 
 // The production C5 end of the AG32 control link on UART1 at 921600 baud
-// (facial_v2_hdl protocol/uart/CONTROL_UART.md, UART control v2). Unlike
+// (hdl repo protocol/uart/CONTROL_UART.md, UART control v2). Unlike
 // ControlLink, which the hw-test uses, it is asynchronous: a reader task of its
 // own decodes every frame, hands replies to the waiting request() by
 // transaction ID, and passes LOG and EVENT frames (transaction 0) to the

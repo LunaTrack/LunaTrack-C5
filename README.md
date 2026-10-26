@@ -17,7 +17,7 @@ receive-buffer ownership and UDP forwarding.
 | `test_apps/hw_test` | Board bring-up hw-test (stages 5 to 7), its own ESP-IDF project |
 | `docs/SUPERVISOR.md` | Production specification: boot sequence, fault policy, setup mode, status LED, device key provisioning |
 
-The production protocols are specified in the facial_v2_hdl repository:
+The production protocols are specified in the hdl repo:
 `protocol/v2/CONTROL_UDP.md` (PC control), `protocol/v2/CONFIG_PARAMS.md`,
 `protocol/uart/CONTROL_UART.md` (AG32 link) and `docs/FIRMWARE_UPDATE.md`; the
 plan is `docs/PRODUCTION_FIRMWARE_PLAN.md` there.
@@ -40,8 +40,8 @@ GPIO9 (AG32 reset) are never driven.
 
 ## hw-test (`test_apps/hw_test`)
 
-Board bring-up stages 5 to 7 (see `docs/HW_TEST_BRINGUP.md` in the facial_v2_hdl
-repository). Build and flash it from its own directory:
+Board bring-up stages 5 to 7 (see `docs/HW_TEST_BRINGUP.md` in the hdl
+repo). Build and flash it from its own directory:
 
 ```
 cd test_apps/hw_test
@@ -81,7 +81,7 @@ session control, which the hw-test does not implement.
 A `STREAM` request with command 2 also has the C5 start the AG32 camera
 capture (`START_CAPTURE` over UART1) and stop it when the stream ends; a
 capture that faults gets `RESTART_CAPTURE`. The PC side is
-`crates/hw-test-receiver` in `facial_v2_pc`, which decodes the three camera
+`crates/hw-test-receiver` in the PC repo, which decodes the three camera
 streams and saves frames as PNG. `stage6_receiver.py` keeps using command 1,
 which forwards the AG32's synthetic records without starting a capture.
 
@@ -91,7 +91,7 @@ so the next run needs an AG32 reset.
 ### AG32 production firmware
 
 The hw-test speaks UART control v2 (`protocol/uart/CONTROL_UART.md` in
-facial_v2_hdl), so it works with the AG32 production firmware (`pio run -e
+the hdl repo), so it works with the AG32 production firmware (`pio run -e
 debug`) as well as the AG32 hw-test. The console prints the AG32's log lines
 (`AG32 I 1234: ...`) and events as they arrive. `tools/configure.py` sends the
 camera parameters of `protocol/v2/CONFIG_PARAMS.md` through the C5 (hw-test

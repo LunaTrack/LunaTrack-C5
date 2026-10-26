@@ -6,7 +6,7 @@
 namespace c5::log_ring {
 
 // The C5 and AG32 log lines of the last few seconds, in RAM, for LOG forwarding
-// to the PC (facial_v2_hdl protocol/v2/CONTROL_UDP.md) and the setup page.
+// to the PC (hdl repo protocol/v2/CONTROL_UDP.md) and the setup page.
 // install() hooks esp_log: every ESP_LOGx line still goes to the console and
 // is also copied here; the AG32's lines arrive over UART1 and are pushed by
 // the AG32 link. The ring keeps the newest lines and overwrites the oldest;

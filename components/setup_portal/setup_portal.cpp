@@ -20,6 +20,7 @@
 #include "config_store.hpp"
 #include "device_key.hpp"
 #include "log_ring.hpp"
+#include "ota_update.hpp"
 #include "wifi_link.hpp"
 
 extern const std::uint8_t page_start[] asm("_binary_index_html_gz_start");
@@ -33,6 +34,10 @@ constexpr char TAG[] = "setup";
 
 constexpr std::size_t BODY_MAX_BYTES = 512U;
 constexpr int         BODY_RECV_RETRIES = 3;
+
+// The firmware upload streams its body in chunks of this size; the buffer is
+// static because the server task's stack is only 8 KiB.
+constexpr std::size_t FIRMWARE_CHUNK_BYTES = 4096U;
 
 // An encoded field value is at most three bytes per decoded byte of the
 // longest field (a 64-character password).
@@ -806,6 +811,91 @@ esp_err_t handle_logs_get(httpd_req_t* request) {
     return ESP_OK;
 }
 
+// The image is a raw body of 1 MB or more, so it bypasses the form body limit
+// and goes straight to flash. The access point is WPA2-protected, so no SHA-256
+// is checked; esp_ota_end validates the image. Every failure after the body
+// started returns ESP_FAIL, which closes the connection with the rest unread.
+esp_err_t handle_firmware_post(httpd_req_t* request) {
+    static std::atomic<bool> running { false };
+    static std::uint8_t      chunk[FIRMWARE_CHUNK_BYTES];
+
+    if (running.exchange(true)) {
+        send_error(request, "409 Conflict", "upload running");
+        return ESP_FAIL;
+    }
+
+    struct Release {
+        ~Release() {
+            running.store(false);
+        }
+    } release;
+
+    const std::size_t image_bytes = request->content_len;
+
+    // A trial image cannot be replaced: restarting it rolls back to the
+    // previous firmware, which then takes the upload.
+    if (!UpdateWriter::running_confirmed()) {
+        send_error(request, "409 Conflict", "running firmware is on trial; restart to roll back, then upload");
+        return ESP_FAIL;
+    }
+
+    if (image_bytes == 0U || image_bytes > UpdateWriter::capacity()) {
+        send_bad_request(request, "image does not fit");
+        return ESP_FAIL;
+    }
+
+    UpdateWriter writer;
+
+    ESP_LOGI(TAG, "firmware upload of %u bytes", (unsigned) image_bytes);
+
+    UpdateError error = writer.begin((std::uint32_t) image_bytes);
+
+    std::size_t received = 0U;
+    int         retries = 0;
+
+    while (error == UpdateError::NONE && received < image_bytes) {
+        const int count = httpd_req_recv(request, (char*) chunk, std::min(sizeof chunk, image_bytes - received));
+
+        if (count == HTTPD_SOCK_ERR_TIMEOUT && ++retries <= BODY_RECV_RETRIES) continue;
+
+        if (count <= 0) {
+            error = UpdateError::WRONG_LENGTH;
+            break;
+        }
+
+        retries = 0;
+        received += (std::size_t) count;
+        error = writer.write(chunk, (std::size_t) count);
+    }
+
+    if (error == UpdateError::NONE) error = writer.finish(nullptr);
+
+    writer.abort();
+
+    if (error != UpdateError::NONE) {
+        ESP_LOGW(TAG, "firmware upload failed: error %u after %u bytes", (unsigned) error, (unsigned) received);
+
+        if (error == UpdateError::FLASH_ERROR) {
+            send_error(request, "500 Internal Server Error", "flash error");
+        } else {
+            send_bad_request(request, error == UpdateError::INVALID_IMAGE ? "invalid image" : "upload incomplete");
+        }
+
+        return ESP_FAIL;
+    }
+
+    ESP_LOGI(TAG, "firmware upload done, %u bytes", (unsigned) image_bytes);
+
+    char buffer[48];
+    Json json(buffer, sizeof buffer);
+
+    json.append_raw("{\"ok\":true,\"bytes\":");
+    json.append_uint((std::uint32_t) image_bytes);
+    json.append_raw("}");
+
+    return send_json(request, nullptr, json);
+}
+
 esp_err_t handle_restart_post(httpd_req_t* request) {
     send_ok(request);
     portal.backend->restart();
@@ -851,6 +941,7 @@ const httpd_uri_t ROUTES[] = {
     { "/api/key", HTTP_GET, handle_key_get, nullptr },
     { "/api/key", HTTP_POST, handle_key_post, nullptr },
     { "/api/logs", HTTP_GET, handle_logs_get, nullptr },
+    { "/api/firmware", HTTP_POST, handle_firmware_post, nullptr },
     { "/api/restart", HTTP_POST, handle_restart_post, nullptr },
     { "/api/factory_reset", HTTP_POST, handle_factory_reset_post, nullptr },
 };

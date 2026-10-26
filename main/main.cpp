@@ -1,10 +1,10 @@
 #include <bootloader_random.h>
 #include <driver/gpio.h>
-#include <esp_app_desc.h>
 #include <esp_attr.h>
 #include <esp_flash.h>
 #include <esp_log.h>
 #include <esp_ota_ops.h>
+#include <esp_rom_crc.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
@@ -21,10 +21,13 @@
 #include "ag32_manager.hpp"
 #include "app_backend.hpp"
 #include "board_pins.hpp"
+#include "build_identity.hpp"
+#include "bytes.hpp"
 #include "config_store.hpp"
 #include "control_server.hpp"
 #include "device_key.hpp"
 #include "log_ring.hpp"
+#include "self_test.hpp"
 #include "setup_portal.hpp"
 #include "spi_receiver.hpp"
 #include "status_led.hpp"
@@ -34,7 +37,7 @@
 
 // facial_v2 C5 production firmware (docs/SUPERVISOR.md). In RUN it brings up
 // the AG32 (Ag32Manager), joins the Wi-Fi station, serves PC control v2
-// (facial_v2_hdl protocol/v2/CONTROL_UDP.md) through ControlServer and
+// (hdl repo protocol/v2/CONTROL_UDP.md) through ControlServer and
 // AppBackend, and forwards every AG32 record from SPI2 to the connected PC.
 // In SETUP it serves the setup page on its own access point (SetupPortal);
 // if that fails, FAILSAFE blinks the cause. app_main stays as the
@@ -52,6 +55,15 @@ constexpr std::uint32_t RECEIVER_STACK_BYTES = 4096U;
 constexpr std::uint32_t SERVER_STACK_BYTES = 8192U;
 constexpr UBaseType_t   RECEIVER_PRIORITY = 10U;
 constexpr UBaseType_t   SERVER_PRIORITY = 6U;
+
+// The self-test of an updated image waits most of its time; it holds an
+// UpdateRecord and writes NVS.
+constexpr std::uint32_t SELF_TEST_STACK_BYTES = 4096U;
+constexpr UBaseType_t   SELF_TEST_PRIORITY = 4U;
+
+// Of the self-test's 60 s, the station gets up to the first 45 s before the
+// capture check runs anyway.
+constexpr std::int64_t CAPTURE_RESERVE_US = 15LL * 1000 * 1000;
 
 constexpr std::uint32_t TICK_MS = 100U;
 constexpr std::uint32_t REPORT_TICKS = 100U;       // 10 s
@@ -115,17 +127,67 @@ bool              backend_started = false;
 std::atomic<bool>         running { false };
 std::atomic<std::uint8_t> escalation { 0U };
 
+// The update record (hdl repo docs/FIRMWARE_UPDATE.md, "Self-test"), and
+// whether this boot is the first of an updated image, still on trial.
+c5::UpdateRecord  update_record {};
+std::atomic<bool> self_testing { false };
+
 // The fault record, written once per distinct code per boot so that a fault
 // repeated by a recovery loop does not wear the flash.
 portMUX_TYPE    fault_lock = portMUX_INITIALIZER_UNLOCKED;
 c5::FaultRecord fault_record {};
 std::uint32_t   faults_this_boot = 0U;
 
+// A v2 data record (hdl repo protocol/v2/DATA_RECORD.md), for the self-test.
+constexpr std::size_t   RECORD_METADATA_BYTES = 14U;
+constexpr std::size_t   RECORD_HEADER_BYTES = 18U;
+constexpr std::size_t   RECORD_PAYLOAD_BYTES = 1400U;
+constexpr std::uint16_t RECORD_MAGIC = 0xC532U;
+constexpr std::uint8_t  RECORD_VERSION = 2U;
+
+// Header, flags zero (the AG32 sets none) and the CRC-32 of bytes 0-13 and the payload.
+int valid_record_stream(const std::uint8_t* data, std::size_t length) {
+    if (length < RECORD_HEADER_BYTES + RECORD_PAYLOAD_BYTES) return -1;
+    if (app::read_le16(data) != RECORD_MAGIC || data[2] != RECORD_VERSION || data[3] > 2U) return -1;
+    if (app::read_le16(data + 6) != 0U || app::read_le16(data + 12) != RECORD_PAYLOAD_BYTES) return -1;
+
+    const std::uint32_t crc
+        = esp_rom_crc32_le(esp_rom_crc32_le(0U, data, RECORD_METADATA_BYTES), data + RECORD_HEADER_BYTES, RECORD_PAYLOAD_BYTES);
+
+    return crc == app::read_le32(data + RECORD_METADATA_BYTES) ? data[3] : -1;
+}
+
 // Records go to the PC as they are, without a copy and without checking: the PC
 // checks the CRC-32 of each. Without a PC the buffer is posted again at once.
-class RecordRouter final : public c5::RecordSink {
+// During a self-test capture the records are checked and counted instead, and
+// none reaches a PC.
+class RecordRouter final : public c5::RecordSink, public app::RecordProbe {
 public:
+    void begin() override {
+        for (std::atomic<std::uint32_t>& count : this->valid) count.store(0U);
+        this->ready_low_at_begin = receiver.ready_low_events();
+        this->probing.store(true);
+    }
+
+    void end(std::uint32_t (&valid)[3]) override {
+        this->probing.store(false);
+        for (std::size_t stream = 0U; stream < 3U; stream++) valid[stream] = this->valid[stream].load();
+
+        // Back-pressure on the AG32 shows as READY dropping; it would end the
+        // capture in a QUEUE_OVERRUN fault.
+        ESP_LOGI(TAG,
+                 "self-test capture: %u READY-low events",
+                 (unsigned) (receiver.ready_low_events() - this->ready_low_at_begin));
+    }
+
     bool on_record(netbuf* record, std::size_t length) override {
+        if (this->probing.load()) {
+            const int stream = valid_record_stream(static_cast<const std::uint8_t*>(record->p->payload), length);
+
+            if (stream >= 0) this->valid[stream]++;
+            return false;
+        }
+
         if (!forwarder.active() || length == 0U) return false;
 
         // The Wi-Fi driver's reference keeps the pbuf alive after the delete;
@@ -135,6 +197,11 @@ public:
         netbuf_delete(record);
         return true;
     }
+
+private:
+    std::atomic<bool>          probing { false };
+    std::uint32_t              ready_low_at_begin = 0U;
+    std::atomic<std::uint32_t> valid[3] {};
 };
 
 RecordRouter router;
@@ -175,8 +242,9 @@ void record_fault(std::uint8_t code) {
     if (backend_started) backend.set_fault_record(copy);
 
     // Codes 2 to 6 arise while running; 1 and 7 are decided at boot. In SETUP
-    // the AG32 manager still records, but nothing escalates further.
-    if (running.load() && code >= FAULT_STATION && code <= FAULT_CAPTURE_LOOP) escalation.store(code);
+    // the AG32 manager still records, but nothing escalates further. During a
+    // self-test the self-test decides: a failure rolls the image back.
+    if (running.load() && !self_testing.load() && code >= FAULT_STATION && code <= FAULT_CAPTURE_LOOP) escalation.store(code);
 }
 
 // The setup request left by restart_into_setup(), consumed so that the boot
@@ -243,6 +311,9 @@ void generate_device_key(char (&key)[c5::DEVICE_KEY_MAX_BYTES + 1U]) {
     }
 }
 
+// Starts the self-test of an image on trial (defined below).
+void start_self_test(bool in_setup);
+
 // The application side of the setup page. status() runs in the HTTP server
 // task; restart() only arms the restart, which the supervisor loop performs.
 class SetupApp final : public c5::SetupBackend {
@@ -271,7 +342,7 @@ public:
             status.timeout_s = left_us > 0 ? (std::uint32_t) (left_us / 1000000) : 0U;
         }
 
-        std::snprintf(status.c5_version, sizeof(status.c5_version), "%s", esp_app_get_description()->version);
+        std::snprintf(status.c5_version, sizeof(status.c5_version), "%s", app::firmware_identity());
         status.ag32_ready = manager.ready();
         if (hello.valid) {
             std::memcpy(status.ag32_version, hello.version, sizeof(status.ag32_version));
@@ -294,8 +365,9 @@ SetupApp setup_app;
     char ssid[app::DEVICE_NAME_MAX_BYTES + 1U] = {};
 
     ESP_LOGW(TAG, "SETUP mode, fault code %u", (unsigned) code);
-    led.set_state(c5::LedState::SETUP);
+    led.set_state(self_testing.load() ? c5::LedState::TRIAL : c5::LedState::SETUP);
     manager.start(store, nullptr, settings.log_level_ag32, record_fault);
+    if (self_testing.load()) start_self_test(true);
 
     // The device key doubles as the WPA2 passphrase, which must be printable
     // ASCII of 8 to 63 bytes; a development seed might not be.
@@ -313,6 +385,7 @@ SetupApp setup_app;
 
     TickType_t    last_wake = xTaskGetTickCount();
     std::uint32_t tick = 0U;
+    c5::LedState  shown = self_testing.load() ? c5::LedState::TRIAL : c5::LedState::SETUP;
 
     while (true) {
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(TICK_MS));
@@ -320,11 +393,24 @@ SetupApp setup_app;
 
         const std::int64_t now_us = esp_timer_get_time();
         const std::int64_t restart_at_us = setup_app.restart_at_us.load();
+        const c5::LedState next = manager.programming() ? c5::LedState::PROGRAMMING
+                                  : self_testing.load() ? c5::LedState::TRIAL
+                                                        : c5::LedState::SETUP;
+
+        if (next != shown) {
+            led.set_state(next);
+            shown = next;
+        }
 
         // A person chose to leave: the crash-loop count starts over.
         if (restart_at_us != 0 && now_us >= restart_at_us) {
             ESP_LOGW(TAG, "leaving setup mode on request");
             boot_counter.count = 0U;
+
+            // Into an image uploaded on the page: the station does not run
+            // here and no records are received, so the baseline holds only the
+            // AG32 checks.
+            app::record_baseline(store, manager, nullptr, false, false);
             esp_restart();
         }
 
@@ -340,6 +426,135 @@ SetupApp setup_app;
                      (unsigned) esp_get_free_heap_size());
         }
     }
+}
+
+bool image_on_trial() {
+    esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
+
+    return esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK && state == ESP_OTA_IMG_PENDING_VERIFY;
+}
+
+// The record at boot: an image on trial starts its self-test (with the
+// baseline the old image left for it, if any); an old image finds a self-test
+// that never finished, which a reset interrupted.
+void take_update_record(bool trial) {
+    update_record = store.load_update();
+
+    if (trial) {
+        if (std::strcmp(update_record.target, app::firmware_identity()) != 0) {
+            // No baseline for this image: uploaded on the setup page, or
+            // restarted without REBOOT. Only the always-required checks apply.
+            update_record = c5::UpdateRecord {};
+            std::snprintf(update_record.target, sizeof(update_record.target), "%s", app::firmware_identity());
+        }
+        update_record.state = c5::UPDATE_RECORD_SELF_TEST;
+        update_record.reason = 0U;
+        update_record.detail = 0xFFU;
+        store.save_update(update_record);
+        self_testing.store(true);
+        ESP_LOGW(TAG, "updated image on trial, running its self-test");
+        return;
+    }
+
+    if (update_record.state != c5::UPDATE_RECORD_SELF_TEST) return;
+
+    if (std::strcmp(update_record.target, app::firmware_identity()) == 0) {
+        // Marked valid, but reset before the record was saved.
+        update_record.state = c5::UPDATE_RECORD_CONFIRMED;
+    } else {
+        update_record.state = c5::UPDATE_RECORD_ROLLED_BACK;
+        update_record.reason = (std::uint8_t) c5::UpdateError::RESET_DURING_SELF_TEST;
+        update_record.detail = 0xFFU;
+        ESP_LOGW(TAG, "the update to %s was reset during its self-test and rolled back", update_record.target);
+    }
+    store.save_update(update_record);
+}
+
+std::uint32_t ms_until(std::int64_t deadline_us) {
+    const std::int64_t left_us = deadline_us - esp_timer_get_time();
+
+    return left_us > 0 ? (std::uint32_t) (left_us / 1000) : 0U;
+}
+
+// The self-test of an image on trial. Passing marks the image valid; failing
+// records the reason and rolls back to the previous image, which then boots
+// in normal operation and re-pairs the AG32. setup is non-null in setup mode,
+// where the station does not run and no records are received.
+void self_test_task(void* setup) {
+    const bool         in_setup = setup != nullptr;
+    const std::int64_t deadline_us = esp_timer_get_time() + (std::int64_t) app::SELF_TEST_LIMIT_MS * 1000;
+
+    // The first bring-up programs the AG32 when its images differ.
+    while (!manager.first_bring_up_done() && esp_timer_get_time() < deadline_us) vTaskDelay(pdMS_TO_TICKS(TICK_MS));
+
+    // The capture waits for the station: while it associates, the key
+    // derivation and the driver's flash writes can stall the record task
+    // longer than the receive buffers last, READY drops, and the AG32 ends
+    // the capture with QUEUE_OVERRUN. Normal streaming never meets this, as
+    // the station is long up by then.
+    const std::int64_t capture_by_us = deadline_us - CAPTURE_RESERVE_US;
+
+    if (!in_setup) {
+        while (!wifi.connected() && esp_timer_get_time() < capture_by_us) vTaskDelay(pdMS_TO_TICKS(TICK_MS));
+    }
+
+    const app::Ag32SelfTest ag32
+        = manager.self_test(in_setup ? nullptr : &router, app::SELF_TEST_CAPTURE_MS, ms_until(deadline_us));
+    const std::uint16_t required = app::required_checks(update_record.baseline);
+
+    // The station gets the rest of the time when it is required.
+    if (!in_setup && (required & app::CHECK_WIFI) != 0U) {
+        while (!wifi.connected() && esp_timer_get_time() < deadline_us) vTaskDelay(pdMS_TO_TICKS(TICK_MS));
+    }
+
+    const c5::SelfTestResult result = app::make_result(ag32, !in_setup, !in_setup && wifi.connected());
+    std::uint8_t             detail = 0xFFU;
+    const c5::UpdateError    error = ag32.answered ? app::judge(update_record.baseline, result, ag32.programming_failed, detail)
+                                                   : c5::UpdateError::SELF_TEST_TIMEOUT;
+
+    update_record.result = result;
+    ESP_LOGI(TAG,
+             "self-test: required 0x%03X, tested 0x%03X, passed 0x%03X, error %u",
+             (unsigned) required,
+             (unsigned) result.tested,
+             (unsigned) result.passed,
+             (unsigned) error);
+
+    if (error == c5::UpdateError::NONE) {
+        // Valid first, then the record: a reset in between leaves a record
+        // that take_update_record() completes.
+        const esp_err_t marked = esp_ota_mark_app_valid_cancel_rollback();
+
+        update_record.state = c5::UPDATE_RECORD_CONFIRMED;
+        store.save_update(update_record);
+        self_testing.store(false);
+        if (backend_started) backend.set_update_state(update_record, false);
+        ESP_LOGI(TAG, "self-test passed, image %s confirmed (%s)", app::firmware_identity(), esp_err_to_name(marked));
+        vTaskDelete(nullptr);
+    }
+
+    update_record.state = c5::UPDATE_RECORD_ROLLED_BACK;
+    update_record.reason = (std::uint8_t) error;
+    update_record.detail = detail;
+    store.save_update(update_record);
+    if (backend_started) backend.set_update_state(update_record, false);
+    ESP_LOGE(TAG, "self-test failed (error %u, detail %u), rolling back", (unsigned) error, (unsigned) detail);
+
+    // Lets the event and the log line out before the restart.
+    vTaskDelay(pdMS_TO_TICKS(300));
+    esp_ota_mark_app_invalid_rollback_and_reboot();
+    esp_restart();
+}
+
+void start_self_test(bool in_setup) {
+    static int setup_marker = 0;
+
+    xTaskCreate(self_test_task,
+                "self_test",
+                SELF_TEST_STACK_BYTES,
+                in_setup ? &setup_marker : nullptr,
+                SELF_TEST_PRIORITY,
+                nullptr);
 }
 
 void configure_button() {
@@ -422,14 +637,15 @@ extern "C" void app_main() {
     const std::uint32_t      boots = count_boot(reset_reason);
 
     led.start();
-    led.set_state(c5::LedState::BOOTING);
+    // An image on trial shows it from the first frame, not after a blue boot.
+    led.set_state(image_on_trial() ? c5::LedState::TRIAL : c5::LedState::BOOTING);
     store.open();
 
     std::uint32_t flash_bytes = 0U;
 
     ESP_LOGI(TAG,
              "facial_v2 C5 %s, reset reason %d, boot %u without a healthy run",
-             esp_app_get_description()->version,
+             app::firmware_identity(),
              (int) reset_reason,
              (unsigned) boots);
     if (esp_flash_get_physical_size(nullptr, &flash_bytes) == ESP_OK) {
@@ -438,6 +654,7 @@ extern "C" void app_main() {
     }
 
     fault_record = store.load_fault();
+    take_update_record(image_on_trial());
 
     // A requested setup mode wins; otherwise a crash loop leads there. The
     // crash loop is recorded once, on the boot that reaches the limit.
@@ -505,6 +722,8 @@ extern "C" void app_main() {
     backend.start(store, settings, manager, wifi, led, forwarder, receiver, server);
     backend_started = true;
     backend.set_fault_record(fault_record);
+    backend.set_record_probe(&router);
+    backend.set_update_state(update_record, self_testing.load());
 
     wifi.start(wifi_settings);
     wipe(wifi_settings.password, sizeof(wifi_settings.password));
@@ -529,6 +748,7 @@ extern "C" void app_main() {
     // The server copied the key.
     wipe(key_buffer, sizeof(key_buffer));
     running.store(true);
+    if (self_testing.load()) start_self_test(false);
 
     TickType_t         last_wake = xTaskGetTickCount();
     std::uint32_t      tick = 0U;
@@ -551,12 +771,17 @@ extern "C" void app_main() {
         manager.capture_state(state, epoch);
         led.set_capture_running(state == app::CAPTURE_RUNNING);
 
-        const bool         station_up = wifi.connected();
-        const bool         pc_connected = server.connected();
-        const c5::LedState next = !manager.first_bring_up_done() ? c5::LedState::BOOTING
-                                  : !station_up                  ? c5::LedState::WIFI_CONNECTING
-                                  : pc_connected                 ? c5::LedState::STREAMING
-                                                                 : c5::LedState::IDLE;
+        const bool station_up = wifi.connected();
+        const bool pc_connected = server.connected();
+        // An image on trial shows it from boot until the self-test decided,
+        // also while it waits for the AG32 or the station; only SWD programming
+        // keeps its own purple pulse.
+        const c5::LedState next = manager.programming() || backend.updating() ? c5::LedState::PROGRAMMING
+                                  : self_testing.load()                       ? c5::LedState::TRIAL
+                                  : !manager.first_bring_up_done()            ? c5::LedState::BOOTING
+                                  : !station_up                               ? c5::LedState::WIFI_CONNECTING
+                                  : pc_connected                              ? c5::LedState::STREAMING
+                                                                              : c5::LedState::IDLE;
 
         if (next != shown) {
             led.set_state(next);
@@ -574,7 +799,7 @@ extern "C" void app_main() {
         if (!pc_connected) exhaustion_handled = false;
 
         // 60 s with the station up and the AG32 ready is a healthy run: the
-        // crash-loop count restarts and an updated image is kept.
+        // crash-loop count restarts. An updated image is kept by its self-test.
         if (station_up && manager.ready()) {
             if (healthy_since_us == 0) healthy_since_us = now_us;
         } else {
@@ -582,11 +807,9 @@ extern "C" void app_main() {
         }
 
         if (!confirmed && healthy_since_us != 0 && now_us - healthy_since_us >= HEALTHY_RUN_US) {
-            const esp_err_t result = esp_ota_mark_app_valid_cancel_rollback();
-
             boot_counter.count = 0U;
             confirmed = true;
-            ESP_LOGI(TAG, "healthy run: boot counter cleared, image confirmed (%s)", esp_err_to_name(result));
+            ESP_LOGI(TAG, "healthy run: boot counter cleared");
         }
 
         // Only the first connection has a deadline: a router that goes away

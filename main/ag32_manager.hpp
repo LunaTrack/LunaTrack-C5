@@ -2,14 +2,17 @@
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 
 #include <cstddef>
 #include <cstdint>
 
 #include "ag32_link.hpp"
+#include "ag32_programmer.hpp"
 #include "config_store.hpp"
 #include "control_backend.hpp"
+#include "probe_monitor.hpp"
 
 namespace c5 {
 class ControlServer;
@@ -24,7 +27,7 @@ constexpr std::uint8_t CAPTURE_RUNNING = 2U;
 constexpr std::uint8_t CAPTURE_STOPPING = 3U;
 constexpr std::uint8_t CAPTURE_FAULT = 4U;
 
-// The UART STATUS result after the request type (facial_v2_hdl
+// The UART STATUS result after the request type (hdl repo
 // protocol/uart/CONTROL_UART.md).
 constexpr std::size_t AG32_STATUS_BYTES = 46U;
 
@@ -43,12 +46,38 @@ struct HelloInfo {
     char          version[33] = {};
 };
 
+// Counts the records of the self-test capture (docs/FIRMWARE_UPDATE.md in
+// the hdl repo, "Self-test"). The record path implements it; the manager
+// brackets the capture with begin() and end().
+class RecordProbe {
+public:
+    virtual void begin() = 0;
+    // Valid records per stream since begin().
+    virtual void end(std::uint32_t (&valid)[3]) = 0;
+
+protected:
+    ~RecordProbe() = default;
+};
+
+// The AG32 part of a self-test.
+struct Ag32SelfTest {
+    bool          answered = false; // false: the request timed out
+    bool          images_intact = false;
+    bool          paired = false;             // HELLO reports the embedded images
+    bool          programming_failed = false; // SWD programming failed this boot
+    bool          camera_ok[3] = {};
+    bool          capture_ran = false; // false: capture was busy or the AG32 not ready
+    std::uint32_t valid_records[3] = {};
+};
+
 struct Ag32ManagerCounters {
     std::uint32_t bring_ups = 0U;        // completed, successful or not
     std::uint32_t failed_bring_ups = 0U; // no HELLO after three attempts
     std::uint32_t capture_faults = 0U;
     std::uint32_t capture_restarts = 0U; // RESTART_CAPTURE sent by the C5 itself
     std::uint32_t dropped_events = 0U;   // unsolicited EVENTs lost to a full queue
+    std::uint32_t programs = 0U;         // SWD programming runs this boot
+    std::uint32_t failed_programs = 0U;
 };
 
 // Owns the AG32 control link and the AG32 lifecycle in a worker task of its
@@ -74,10 +103,10 @@ public:
     // when the command queue is full, which the server answers with BUSY.
     bool submit(std::uint32_t token, std::uint8_t request_type, const std::uint8_t* body, std::size_t body_bytes);
 
-    // Answers the request with NACK DENIED (no detail), in order with the other
+    // Answers the request with NACK reason (no detail), in order with the other
     // commands, so the result never re-enters the server from its own submit()
     // call.
-    bool deny(std::uint32_t token);
+    bool deny(std::uint32_t token, std::uint8_t reason);
 
     // LOG_LEVEL_AG32 changed: sent at once if the AG32 is up, and after every
     // bring-up.
@@ -91,6 +120,24 @@ public:
 
     // True once the first bring-up has finished, successful or not.
     bool first_bring_up_done() const;
+
+    // True while the AG32 is being programmed over SWD.
+    bool programming() const;
+
+    // True once the AG32 was programmed successfully during this boot.
+    bool programmed_this_boot() const;
+
+    // True while an external debug probe is active on the SWD port; the AG32
+    // is then left alone (docs/SUPERVISOR.md).
+    bool debugger_active() const {
+        return this->probe_monitor.active();
+    }
+
+    // Runs the AG32 part of a self-test in the worker, between bring-ups: the
+    // pairing, the cameras and, with a probe and capture stopped, a capture of
+    // capture_ms whose records the probe counts. Blocks the caller up to
+    // timeout_ms; one caller at a time.
+    Ag32SelfTest self_test(RecordProbe* probe, std::uint32_t capture_ms, std::uint32_t timeout_ms);
 
     void capture_state(std::uint8_t& state, std::uint16_t& epoch) const;
 
@@ -153,11 +200,15 @@ private:
     void stop_unwanted_capture();
     void execute(const Command& command);
     bool bring_up(bool reset);
+    bool contact(bool reset, HelloInfo& hello, bool& cameras_ok);
+    bool paired(const HelloInfo& hello) const;
+    bool program_ag32();
     bool wait_booted(std::uint32_t timeout_ms);
     bool hello_request(HelloInfo& info);
     bool send_log_level();
     bool push_profile();
     void announce_reboot();
+    void serve_self_test();
     void poll_status();
     void capture_fault_seen(std::uint16_t epoch);
     void restart_capture();
@@ -187,24 +238,36 @@ private:
     HelloInfo            info {};
     bool                 status_valid = false;
     std::uint8_t         status_result[AG32_STATUS_BYTES] = {};
+    bool                 is_programming = false;
+    bool                 programmed = false;
+
+    // A self-test request and its result, under lock; done is given when served.
+    SemaphoreHandle_t self_test_done = nullptr;
+    bool              self_test_pending = false;
+    RecordProbe*      self_test_probe = nullptr;
+    std::uint32_t     self_test_capture_ms = 0U;
+    Ag32SelfTest      self_test_result {};
 
     // Worker only.
-    std::uint8_t     log_level = 2U;
-    bool             booted_seen = false;
-    std::uint32_t    booted_id = 0U;
-    bool             capture_wanted = false;
-    bool             unwanted_logged = false;
-    bool             connection_encrypted = false;
-    std::uint32_t    connection_epochs = 0U;
-    std::uint32_t    missed_polls = 0U;
-    std::int64_t     retry_at_us = 0;
-    std::int64_t     last_restart_us = 0;
-    std::uint32_t    fault_times_s[5] = {};
-    std::size_t      fault_index = 0U;
-    std::uint32_t    start_timeouts = 0U;
-    c5::ControlFrame reply {};
-    std::uint8_t     payload[c5::CONTROL_MAX_PAYLOAD_BYTES] = {};
-    Command          command {};
+    c5::Ag32Programmer programmer;
+    c5::ProbeMonitor   probe_monitor;
+    bool               images_intact = false;
+    std::uint8_t       log_level = 2U;
+    bool               booted_seen = false;
+    std::uint32_t      booted_id = 0U;
+    bool               capture_wanted = false;
+    bool               unwanted_logged = false;
+    bool               connection_encrypted = false;
+    std::uint32_t      connection_epochs = 0U;
+    std::uint32_t      missed_polls = 0U;
+    std::int64_t       retry_at_us = 0;
+    std::int64_t       last_restart_us = 0;
+    std::uint32_t      fault_times_s[5] = {};
+    std::size_t        fault_index = 0U;
+    std::uint32_t      start_timeouts = 0U;
+    c5::ControlFrame   reply {};
+    std::uint8_t       payload[c5::CONTROL_MAX_PAYLOAD_BYTES] = {};
+    Command            command {};
 
     // The saved capture profile, or the profile being saved; 1 KB, kept off the
     // worker stack.

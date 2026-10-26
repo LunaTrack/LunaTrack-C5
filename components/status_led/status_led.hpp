@@ -11,6 +11,7 @@ enum class LedState : std::uint8_t {
     WIFI_CONNECTING, // blue, blinking
     IDLE,            // green, breathing over 5 s: no PC connected
     STREAMING,       // green: PC connected
+    TRIAL,           // purple, breathing: an updated image is on trial, until its self-test decided
     SETUP,           // amber, pulsing
     FAILSAFE,        // red blink code
 };

@@ -36,7 +36,7 @@ public:
     void start();
 
     // Sends the following records to address:port, until clear_destination().
-    // With data_key, every record is encrypted with AES-128-CTR as facial_v2_hdl
+    // With data_key, every record is encrypted with AES-128-CTR as the hdl repo's
     // protocol/v2/DATA_RECORD.md describes, in place just before it is sent.
     // owner tags the destination with its connection's generation.
     void set_destination(const ip_addr_t&    address,

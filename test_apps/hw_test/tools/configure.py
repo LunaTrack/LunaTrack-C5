@@ -4,7 +4,7 @@
 Sends one hw-test configure request (FV2T command 3) to the C5 control port; the
 C5 forwards its payload to the AG32 as a UART CONFIGURE_CAPTURE request and returns
 the reply (test_apps/hw_test/main/stream_server.hpp). Parameters and entry
-encoding: facial_v2_hdl protocol/v2/CONFIG_PARAMS.md.
+encoding: hdl repo protocol/v2/CONFIG_PARAMS.md.
 
 Examples:
     python configure.py 192.168.1.50 get 0xff:0           # every parameter of camera 0

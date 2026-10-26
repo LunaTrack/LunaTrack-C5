@@ -21,7 +21,7 @@ struct ControlServerCounters {
     std::uint32_t events_sent = 0U;
 };
 
-// PC control v2 on UDP port 47531 (facial_v2_hdl protocol/v2/CONTROL_UDP.md):
+// PC control v2 on UDP port 47531 (hdl repo protocol/v2/CONTROL_UDP.md):
 // DISCOVERY broadcasts and PROBE answers, key and session handshakes with the
 // HMAC-SHA256 trailers, the 8 stored sessions, one active connection with its
 // replay window and 16-entry response cache, the session requests, LOG
