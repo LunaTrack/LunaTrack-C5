@@ -594,15 +594,17 @@ void WifiLink::print_state() const {
     // The heap holds every record still queued in the Wi-Fi driver, so its
     // minimum shows how close the driver came to running the buffers out.
     ESP_LOGI(TAG,
-             IPSTR ", channel %u, %s, RSSI %d dBm, %u disconnects | heap free %u, minimum %u, largest %u",
+             "connected as " IPSTR ", channel %u, %s, RSSI %d dBm, %u disconnects so far",
              IP2STR(&address),
              (unsigned) link.channel,
              phy_name(link.phy),
              (int) link.rssi,
-             (unsigned) disconnects.load(std::memory_order_relaxed),
-             (unsigned) heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
-             (unsigned) heap_caps_get_minimum_free_size(MALLOC_CAP_DEFAULT),
-             (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
+             (unsigned) disconnects.load(std::memory_order_relaxed));
+    ESP_LOGI(TAG,
+             "heap: %u KB free, lowest %u KB, largest block %u KB",
+             (unsigned) (heap_caps_get_free_size(MALLOC_CAP_DEFAULT) / 1024U),
+             (unsigned) (heap_caps_get_minimum_free_size(MALLOC_CAP_DEFAULT) / 1024U),
+             (unsigned) (heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT) / 1024U));
 }
 
 bool dev_seed_wifi(WifiSettings& settings) {

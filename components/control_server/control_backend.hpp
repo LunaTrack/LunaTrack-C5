@@ -17,6 +17,7 @@ constexpr std::uint8_t PC_DEVICE_INFO = 0x08U;
 constexpr std::uint8_t PC_DEVICE_ACTION = 0x09U;
 constexpr std::uint8_t PC_UPDATE_BEGIN = 0x0AU;
 constexpr std::uint8_t PC_UPDATE_STATUS = 0x0BU;
+constexpr std::uint8_t PC_LOG_READ = 0x0CU;
 
 constexpr std::uint8_t REASON_OK = 0U;
 constexpr std::uint8_t REASON_UNSUPPORTED = 5U;

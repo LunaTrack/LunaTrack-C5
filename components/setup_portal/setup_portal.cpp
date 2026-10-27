@@ -46,9 +46,6 @@ constexpr std::size_t ENCODED_FIELD_BYTES = 3U * 64U + 1U;
 constexpr std::size_t SCAN_MAX = 24U;
 constexpr std::size_t LOG_LINES_MAX = 32U;
 
-// log_ring keeps 48 lines; a reader without a cursor starts at the oldest.
-constexpr std::uint32_t RING_LINES = 48U;
-
 // 3 sockets are the server's own and one is the DNS socket. A phone opens
 // several connections at once right after joining (probes, the page and
 // its polls), so the server takes all the rest, up to 12.
@@ -729,31 +726,35 @@ esp_err_t handle_key_post(httpd_req_t* request) {
 }
 
 esp_err_t handle_logs_get(httpd_req_t* request) {
-    std::uint32_t cursor = 0U;
-    bool          has_cursor = false;
+    log_ring::Cursor cursor {};
+    bool             has_cursor = false;
 
     char query[64];
 
+    // The cursor is "offset.index", as the last reply's next gave it.
     if (httpd_req_get_url_query_str(request, query, sizeof query) == ESP_OK) {
-        char value[16];
+        char value[32];
 
         if (httpd_query_key_value(query, "cursor", value, sizeof value) == ESP_OK) {
             char*               end = nullptr;
-            const unsigned long parsed = std::strtoul(value, &end, 10);
+            const unsigned long offset = std::strtoul(value, &end, 10);
 
-            if (value[0] == '\0' || *end != '\0') return send_bad_request(request, "invalid cursor");
+            if (end == value || *end != '.') return send_bad_request(request, "invalid cursor");
 
-            cursor = (std::uint32_t) parsed;
+            const char* const   index_text = end + 1;
+            const unsigned long index = std::strtoul(index_text, &end, 10);
+
+            if (end == index_text || *end != '\0') return send_bad_request(request, "invalid cursor");
+
+            cursor = log_ring::Cursor { (std::uint32_t) offset, (std::uint32_t) index };
             has_cursor = true;
         }
     }
 
-    // The oldest line kept, which is not a loss for a reader that asked for it.
-    if (!has_cursor) {
-        const std::uint32_t head = log_ring::head();
-
-        cursor = head > RING_LINES ? head - RING_LINES : 0U;
-    }
+    // A reader without a cursor gets the whole boot from its first line, so the
+    // page always shows the same start. A setup-mode boot is short; the part of
+    // the ring already overwritten is skipped, which is not a loss for a reader
+    // that asked for no particular line.
 
     begin_response(request, nullptr, "application/json");
     httpd_resp_send_chunk(request, "{\"lines\":[", HTTPD_RESP_USE_STRLEN);
@@ -780,7 +781,7 @@ esp_err_t handle_logs_get(httpd_req_t* request) {
         first = false;
 
         json.append_raw("{\"seq\":");
-        json.append_uint(line.sequence);
+        json.append_uint(line.at.offset);
         json.append_raw(",\"t\":");
         json.append_uint(line.uptime_ms);
         json.append_raw(",\"src\":");
@@ -798,8 +799,11 @@ esp_err_t handle_logs_get(httpd_req_t* request) {
         char buffer[64];
         Json json(buffer, sizeof buffer);
 
-        json.append_raw("],\"next\":");
-        json.append_uint(cursor);
+        json.append_raw("],\"next\":\"");
+        json.append_uint(cursor.offset);
+        json.append_raw(".");
+        json.append_uint(cursor.index);
+        json.append_raw("\"");
         json.append_raw(",\"skipped\":");
         json.append_uint(skipped);
         json.append_raw("}");

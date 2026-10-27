@@ -13,6 +13,7 @@
 #include <lwip/pbuf.h>
 
 #include <atomic>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -69,6 +70,12 @@ constexpr std::uint32_t TICK_MS = 100U;
 constexpr std::uint32_t REPORT_TICKS = 100U;       // 10 s
 constexpr std::uint32_t WIFI_REPORT_TICKS = 300U;  // 30 s
 constexpr std::uint32_t SETUP_REPORT_TICKS = 300U; // 30 s
+
+// The periodic report: its lines, the longest one, and how often an unchanged
+// line is repeated anyway.
+constexpr std::size_t   REPORT_LINES = 5U;
+constexpr std::size_t   REPORT_LINE_BYTES = 160U;
+constexpr std::int64_t  REPORT_REPEAT_US = 5LL * 60 * 1000 * 1000;
 constexpr std::int64_t  HEALTHY_RUN_US = 60LL * 1000 * 1000;
 constexpr std::int64_t  BUTTON_HOLD_US = 3LL * 1000 * 1000;
 constexpr std::int64_t  STATION_TIMEOUT_US = 120LL * 1000 * 1000;
@@ -76,7 +83,11 @@ constexpr std::int64_t  SETUP_TIMEOUT_US = 10LL * 60 * 1000 * 1000;
 constexpr std::int64_t  SETUP_RESTART_DELAY_US = 500 * 1000;
 constexpr std::uint32_t AUTH_FAILURES_LIMIT = 3U;
 
-constexpr std::uint32_t MIN_FLASH_BYTES = 4U * 1024U * 1024U;
+constexpr std::uint32_t MIN_FLASH_BYTES = 16U * 1024U * 1024U;
+
+// The pinned boot log runs until RUN (station up, AG32 ready) or SETUP, and
+// this much longer (hdl repo docs/DIAGNOSTIC_LOGS.md).
+constexpr std::uint32_t BOOT_LOG_TAIL_MS = 5000U;
 
 // Supervisor fault codes (docs/SUPERVISOR.md); 8 is only a blink code.
 constexpr std::uint8_t  FAULT_CRASH_LOOP = 1U;
@@ -365,6 +376,7 @@ SetupApp setup_app;
     char ssid[app::DEVICE_NAME_MAX_BYTES + 1U] = {};
 
     ESP_LOGW(TAG, "SETUP mode, fault code %u", (unsigned) code);
+    c5::log_ring::end_boot_phase(BOOT_LOG_TAIL_MS);
     led.set_state(self_testing.load() ? c5::LedState::TRIAL : c5::LedState::SETUP);
     manager.start(store, nullptr, settings.log_level_ag32, record_fault);
     if (self_testing.load()) start_self_test(true);
@@ -573,44 +585,105 @@ unsigned stack_free(TaskHandle_t task) {
     return task != nullptr ? (unsigned) uxTaskGetStackHighWaterMark(task) : 0U;
 }
 
+const char* capture_state_name(std::uint8_t state) {
+    switch (state) {
+    case app::CAPTURE_STOPPED:
+        return "stopped";
+    case app::CAPTURE_STARTING:
+        return "starting";
+    case app::CAPTURE_RUNNING:
+        return "running";
+    case app::CAPTURE_STOPPING:
+        return "stopping";
+    case app::CAPTURE_FAULT:
+        return "fault";
+    default:
+        return "unknown";
+    }
+}
+
+// One line of the periodic report. It is logged when its text differs from
+// the last time, and repeated after REPORT_REPEAT_US as a sign of life, so an
+// idle device does not fill the log with the same numbers.
+void report_line(std::size_t line, std::int64_t now_us, const char* format, ...) __attribute__((format(printf, 3, 4)));
+
+void report_line(std::size_t line, std::int64_t now_us, const char* format, ...) {
+    static char         last_text[REPORT_LINES][REPORT_LINE_BYTES] = {};
+    static std::int64_t last_us[REPORT_LINES] = {};
+
+    char    text[REPORT_LINE_BYTES];
+    va_list arguments;
+
+    va_start(arguments, format);
+    std::vsnprintf(text, sizeof(text), format, arguments);
+    va_end(arguments);
+
+    if (std::strcmp(text, last_text[line]) == 0 && now_us - last_us[line] < REPORT_REPEAT_US) return;
+
+    std::memcpy(last_text[line], text, sizeof(text));
+    last_us[line] = now_us;
+    ESP_LOGI(TAG, "%s", text);
+}
+
 void print_report(std::uint8_t state, std::uint16_t epoch) {
     const c5::ForwardCounters        forward = forwarder.counters();
     const c5::Ag32LinkCounters&      link = manager.link_counters();
     const c5::ControlServerCounters& control = server.counters();
     const app::Ag32ManagerCounters&  ag32 = manager.counters();
+    const std::int64_t               now_us = esp_timer_get_time();
 
-    ESP_LOGI(TAG,
-             "records fwd %u enc %u drop %u retry %u | ready-low %u | uart req %u rep %u timeout %u bad %u | server dgram %u "
-             "drop %u hs %u rej %u ended %u | capture %u epoch %u | ag32 bring-ups %u faults %u restarts %u",
-             (unsigned) forward.forwarded,
-             (unsigned) forward.encrypted,
-             (unsigned) forward.dropped,
-             (unsigned) forward.retries,
-             (unsigned) receiver.ready_low_events(),
-             (unsigned) link.requests,
-             (unsigned) link.replies,
-             (unsigned) link.timeouts,
-             (unsigned) link.bad_frames,
-             (unsigned) control.datagrams,
-             (unsigned) control.dropped,
-             (unsigned) control.handshakes,
-             (unsigned) control.rejected,
-             (unsigned) control.connections_ended,
-             (unsigned) state,
-             (unsigned) epoch,
-             (unsigned) ag32.bring_ups,
-             (unsigned) ag32.capture_faults,
-             (unsigned) ag32.capture_restarts);
+    // The forwarding rate over the time since the last report.
+    static std::uint32_t last_forwarded = 0U;
+    static std::int64_t  last_report_us = 0;
+    const std::uint32_t  forwarded = (std::uint32_t) forward.forwarded;
+    const unsigned       per_second
+        = last_report_us != 0 && now_us > last_report_us
+              ? (unsigned) ((std::uint64_t) (forwarded - last_forwarded) * 1000000U / (std::uint64_t) (now_us - last_report_us))
+              : 0U;
+
+    last_forwarded = forwarded;
+    last_report_us = now_us;
+
+    report_line(0U,
+                now_us,
+                "capture %s, epoch %u: %u records/s, %u records forwarded (%u encrypted)",
+                capture_state_name(state),
+                (unsigned) epoch,
+                per_second,
+                (unsigned) forwarded,
+                (unsigned) forward.encrypted);
+    report_line(1U,
+                now_us,
+                "data path problems: %u records dropped, %u send retries, READY low %u times",
+                (unsigned) forward.dropped,
+                (unsigned) forward.retries,
+                (unsigned) receiver.ready_low_events());
+    report_line(2U,
+                now_us,
+                "AG32: brought up %u times, %u capture faults, %u capture restarts; link %u timeouts, %u bad frames",
+                (unsigned) ag32.bring_ups,
+                (unsigned) ag32.capture_faults,
+                (unsigned) ag32.capture_restarts,
+                (unsigned) link.timeouts,
+                (unsigned) link.bad_frames);
+    report_line(3U,
+                now_us,
+                "PC control: %u handshakes, %u rejected, %u connections ended, %u datagrams dropped",
+                (unsigned) control.handshakes,
+                (unsigned) control.rejected,
+                (unsigned) control.connections_ended,
+                (unsigned) control.dropped);
 
     // A minimum near zero is a stack about to overflow.
-    ESP_LOGI(TAG,
-             "stack free (min bytes): spi_rx %u ctrl %u ag32 %u ag32_rx %u status_led %u main %u",
-             stack_free(receiver_handle),
-             stack_free(server_handle),
-             stack_free(xTaskGetHandle("ag32")),
-             stack_free(xTaskGetHandle("ag32_rx")),
-             stack_free(xTaskGetHandle("status_led")),
-             (unsigned) uxTaskGetStackHighWaterMark(nullptr));
+    report_line(4U,
+                now_us,
+                "smallest free stack (bytes): spi_rx %u, ctrl %u, ag32 %u, ag32_rx %u, status_led %u, main %u",
+                stack_free(receiver_handle),
+                stack_free(server_handle),
+                stack_free(xTaskGetHandle("ag32")),
+                stack_free(xTaskGetHandle("ag32_rx")),
+                stack_free(xTaskGetHandle("status_led")),
+                (unsigned) uxTaskGetStackHighWaterMark(nullptr));
 }
 
 } // namespace
@@ -650,7 +723,7 @@ extern "C" void app_main() {
              (unsigned) boots);
     if (esp_flash_get_physical_size(nullptr, &flash_bytes) == ESP_OK) {
         ESP_LOGI(TAG, "flash %u KB", (unsigned) (flash_bytes / 1024U));
-        if (flash_bytes < MIN_FLASH_BYTES) ESP_LOGW(TAG, "flash is smaller than 4 MB, the update partitions do not fit");
+        if (flash_bytes < MIN_FLASH_BYTES) ESP_LOGW(TAG, "flash is smaller than 16 MB, the log partitions do not fit");
     }
 
     fault_record = store.load_fault();
@@ -802,6 +875,7 @@ extern "C" void app_main() {
         // crash-loop count restarts. An updated image is kept by its self-test.
         if (station_up && manager.ready()) {
             if (healthy_since_us == 0) healthy_since_us = now_us;
+            c5::log_ring::end_boot_phase(BOOT_LOG_TAIL_MS);
         } else {
             healthy_since_us = 0;
         }

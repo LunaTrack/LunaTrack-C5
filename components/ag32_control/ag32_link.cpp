@@ -28,6 +28,10 @@ constexpr UBaseType_t   READER_PRIORITY = 7U;
 constexpr std::size_t   READ_CHUNK_BYTES = 64U;
 constexpr TickType_t    READ_TIMEOUT_TICKS = pdMS_TO_TICKS(20);
 
+// The shortest frame, a header and the CRC with no payload, COBS-encodes to 9
+// bytes (hdl repo protocol/uart/CONTROL_UART.md).
+constexpr std::size_t ENCODED_MIN_BYTES = CONTROL_HEADER_BYTES + CONTROL_CRC_BYTES + 1U;
+
 // Retransmissions of a request without a reply (protocol/uart/CONTROL_UART.md).
 constexpr std::uint32_t REQUEST_RETRANSMISSIONS = 3U;
 
@@ -91,8 +95,12 @@ void Ag32Link::read_forever() {
                 if (discarding) {
                     this->totals.bad_frames++;
                     ESP_LOGD(TAG, "oversized frame discarded");
-                } else if (length > 0U) {
+                } else if (length >= ENCODED_MIN_BYTES) {
                     this->dispatch(encoded, length);
+                } else if (length > 0U) {
+                    // Too short for any frame: line noise from an AG32 reset,
+                    // which its start delimiter cuts off. Not a link error.
+                    ESP_LOGD(TAG, "%u noise bytes ignored", (unsigned) length);
                 }
                 length = 0U;
                 discarding = false;

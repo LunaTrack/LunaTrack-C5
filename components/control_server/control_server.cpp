@@ -100,12 +100,25 @@ constexpr int           RECEIVE_TIMEOUT_MS = 20;
 // legitimate request and takes about 16 s with the profile pushes.
 constexpr std::uint32_t PENDING_LIMIT_MS = 30000U;
 
-constexpr std::size_t ISSUED_NONCES = 3U;
-constexpr std::size_t PROBE_SOURCES = 4U;
-constexpr std::size_t HANDSHAKE_REPLIES = 4U;
-constexpr std::size_t CACHED_RESPONSES = 16U;
-constexpr std::size_t LOG_LINES_PER_PASS = 16U;
-constexpr std::size_t POST_QUEUE_LENGTH = 8U;
+constexpr std::size_t  ISSUED_NONCES = 3U;
+constexpr std::size_t  PROBE_SOURCES = 4U;
+constexpr std::size_t  HANDSHAKE_REPLIES = 4U;
+constexpr std::size_t  CACHED_RESPONSES = 16U;
+constexpr std::size_t  LOG_LINES_PER_PASS = 16U;
+constexpr std::size_t  LOG_PART_BYTES = 242U; // text of one LOG, so its body is 256 bytes
+constexpr std::uint8_t LOG_PART_MORE = 0x80U;
+
+// LOG_READ: area u8, generation u32, offset u32; the reply is a log chunk of a
+// 14-byte header and up to 237 record stream bytes, a full ACK result.
+constexpr std::size_t  LOG_READ_BYTES = 9U;
+constexpr std::size_t  LOG_CHUNK_HEADER_BYTES = 14U;
+constexpr std::size_t  LOG_CHUNK_DATA_BYTES = MAX_RESULT_BYTES - LOG_CHUNK_HEADER_BYTES;
+constexpr std::uint8_t LOG_CHUNK_END = 0x01U;
+constexpr std::uint8_t LOG_AREA_FAULTS = 0U;
+constexpr std::uint8_t LOG_AREA_RECORDING = 1U;
+constexpr std::uint8_t LOG_AREA_PREVIOUS_BOOT = 2U;
+constexpr std::uint8_t LOG_AREA_CURRENT_BOOT = 3U;
+constexpr std::size_t  POST_QUEUE_LENGTH = 8U;
 
 constexpr std::uint32_t IDLE_UNKNOWN = 0xFFFFFFFFU;
 
@@ -169,11 +182,11 @@ struct Connection {
     std::uint32_t highest_txid = 0U;
     std::uint64_t seen = 0U;
 
-    std::uint32_t last_verified_ms = 0U;
-    std::uint32_t notify_txid = 1U; // next LOG / EVENT txid
-    std::uint32_t log_cursor = 0U;
-    std::uint32_t log_skipped = 0U; // overwritten lines not yet reported
-    Pending       pending {};
+    std::uint32_t    last_verified_ms = 0U;
+    std::uint32_t    notify_txid = 1U; // next LOG / EVENT txid
+    log_ring::Cursor log_cursor {};
+    std::uint32_t    log_skipped = 0U; // overwritten records not yet reported
+    Pending          pending {};
 };
 
 // What the other tasks hand to the server task.
@@ -1045,6 +1058,41 @@ void handle_device_action(std::uint32_t txid, const std::uint8_t* args, std::siz
     }
 }
 
+// Fills a log chunk (protocol/v2/CONTROL_UDP.md) of area from offset into out,
+// which holds MAX_RESULT_BYTES. Returns its length, or 0 for an unknown area or
+// a nonzero generation the area does not hold.
+std::size_t log_chunk(std::uint8_t area, std::uint32_t generation, std::uint32_t offset, std::uint8_t* out) {
+    std::uint32_t held = 0U;
+    std::uint32_t total = 0U;
+    std::size_t   data_bytes = 0U;
+
+    if (area == LOG_AREA_PREVIOUS_BOOT || area == LOG_AREA_CURRENT_BOOT) {
+        const log_ring::Slot slot = area == LOG_AREA_CURRENT_BOOT ? log_ring::SLOT_CURRENT : log_ring::SLOT_PREVIOUS;
+
+        // Until the diag partition keeps boot_number, the slot serial names the boot.
+        held = log_ring::extent(slot).serial;
+        if (generation != 0U && generation != held) return 0U;
+
+        data_bytes = log_ring::read_stream(slot, offset, out + LOG_CHUNK_HEADER_BYTES, LOG_CHUNK_DATA_BYTES);
+
+        // The end after the copy, so a growing area never ends before the data.
+        total = log_ring::extent(slot).end;
+    } else if (area == LOG_AREA_FAULTS || area == LOG_AREA_RECORDING) {
+        // Neither is kept yet; both are empty.
+        if (generation != 0U) return 0U;
+    } else {
+        return 0U;
+    }
+
+    // area, flags, generation, offset, total, data.
+    out[0] = area;
+    out[1] = offset + data_bytes >= total ? LOG_CHUNK_END : 0U;
+    write_le32(out + 2, held);
+    write_le32(out + 6, offset);
+    write_le32(out + 10, total);
+    return LOG_CHUNK_HEADER_BYTES + data_bytes;
+}
+
 void dispatch(std::uint8_t type, std::uint32_t txid, const std::uint8_t* args, std::size_t args_bytes) {
     std::uint8_t result[MAX_RESULT_BYTES];
     std::uint8_t detail = NO_DETAIL;
@@ -1074,6 +1122,14 @@ void dispatch(std::uint8_t type, std::uint32_t txid, const std::uint8_t* args, s
     case PC_UPDATE_STATUS:
         respond_ack(txid, type, result, server.backend->update_status(result, sizeof(result)));
         break;
+
+    case PC_LOG_READ: {
+        const std::size_t length = log_chunk(args[0], read_le32(args + 1), read_le32(args + 5), result);
+
+        if (length == 0U) respond_nack(txid, type, REASON_INVALID_PARAM, NO_DETAIL, "no such log area or generation");
+        else respond_ack(txid, type, result, length);
+        break;
+    }
 
     case PC_UPDATE_BEGIN: {
         if (refuse_if_busy(txid, type)) break;
@@ -1225,6 +1281,9 @@ bool session_layout_valid(std::uint8_t type, const std::uint8_t* body, std::size
             return true; // answered UNSUPPORTED
         }
         return false;
+
+    case PC_LOG_READ:
+        return args_bytes == LOG_READ_BYTES;
 
     case PC_UPDATE_BEGIN:
         return args_bytes >= UPDATE_BEGIN_FIXED_BYTES && args[UPDATE_BEGIN_FIXED_BYTES - 1U] <= MAX_NAME_BYTES
@@ -1381,22 +1440,34 @@ void forward_logs() {
             = connection.log_skipped + skipped < connection.log_skipped ? 0xFFFFFFFFU : connection.log_skipped + skipped;
         if ((sources & (1U << line.source)) == 0U) continue;
 
-        const std::uint32_t dropped = (std::uint32_t) line.dropped + connection.log_skipped;
-        const std::size_t   text_bytes = line.length <= log_ring::TEXT_MAX_BYTES ? line.length : log_ring::TEXT_MAX_BYTES;
-        std::uint8_t        body[12U + 1U + log_ring::TEXT_MAX_BYTES];
+        const std::uint32_t sum = (std::uint32_t) line.dropped + connection.log_skipped;
+        const std::uint16_t dropped = sum > 0xFFFFU || sum < connection.log_skipped ? 0xFFFFU : (std::uint16_t) sum;
+        const std::size_t   parts = line.length == 0U ? 1U : (line.length + LOG_PART_BYTES - 1U) / LOG_PART_BYTES;
+        bool                sent = true;
 
-        // conn_id, source, level, dropped (saturating), uptime, text.
-        write_le32(body, connection.conn_id);
-        body[4] = line.source;
-        body[5] = line.level;
-        write_le16(body + 6, dropped > 0xFFFFU || dropped < connection.log_skipped ? 0xFFFFU : (std::uint16_t) dropped);
-        write_le32(body + 8, line.uptime_ms);
-        body[12] = (std::uint8_t) text_bytes;
-        std::memcpy(body + 13, line.text, text_bytes);
         connection.log_skipped = 0U;
 
-        // Never log from here: the line would come back as a LOG.
-        if (notify(TYPE_LOG, body, 13U + text_bytes)) server.totals->logs_sent++;
+        // A line longer than one body goes out as consecutive parts that repeat
+        // the line fields; the PC joins them. Never log from here: the line
+        // would come back as a LOG.
+        for (std::size_t part = 0U; part < parts; part++) {
+            const std::size_t first = part * LOG_PART_BYTES;
+            const std::size_t rest = line.length - first;
+            const std::size_t text_bytes = rest < LOG_PART_BYTES ? rest : LOG_PART_BYTES;
+            std::uint8_t      body[14U + LOG_PART_BYTES];
+
+            // conn_id, source, level, dropped (saturating), uptime, part, text.
+            write_le32(body, connection.conn_id);
+            body[4] = line.source;
+            body[5] = line.level;
+            write_le16(body + 6, dropped);
+            write_le32(body + 8, line.uptime_ms);
+            body[12] = (std::uint8_t) (part | (part + 1U < parts ? LOG_PART_MORE : 0U));
+            body[13] = (std::uint8_t) text_bytes;
+            std::memcpy(body + 14, line.text + first, text_bytes);
+            sent = notify(TYPE_LOG, body, 14U + text_bytes) && sent;
+        }
+        if (sent) server.totals->logs_sent++;
     }
 }
 

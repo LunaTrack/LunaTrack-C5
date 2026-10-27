@@ -2,9 +2,11 @@
 # this file: delete sdkconfig and rebuild after changing anything here.
 CONFIG_IDF_TARGET="esp32c5"
 
-# 4 MB flash with two OTA slots; a new image runs on probation until the
-# supervisor marks it valid after a healthy run.
-CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+# Every board is an ESP32-C5 N16R8: 16 MB flash, 8 MB PSRAM. Two OTA slots
+# fill the first 4 MB; a new image runs on probation until the supervisor
+# marks it valid after a healthy run. The diagnostic log partitions follow
+# (hdl repo docs/DIAGNOSTIC_LOGS.md).
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
@@ -58,3 +60,11 @@ CONFIG_LWIP_TCPIP_TASK_PRIO=18
 
 # Setup mode: a phone opens many HTTP connections at once after joining.
 CONFIG_LWIP_MAX_SOCKETS=16
+
+# PSRAM holds the boot log in noinit memory, which survives a software reset
+# (hdl repo docs/DIAGNOSTIC_LOGS.md). Only explicit allocations go there, so
+# malloc, lwIP and Wi-Fi stay in internal RAM as before.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_USE_CAPS_ALLOC=y
+CONFIG_SPIRAM_ALLOW_NOINIT_SEG_EXTERNAL_MEMORY=y

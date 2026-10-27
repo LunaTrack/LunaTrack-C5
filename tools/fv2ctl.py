@@ -63,15 +63,27 @@ FLAGS_VALID_MASK = 0x0F
 
 T_STATUS, T_CONFIGURE_CAPTURE, T_START_CAPTURE, T_STOP_CAPTURE, T_RESTART_CAPTURE = 0x02, 0x03, 0x04, 0x05, 0x06
 T_CONFIGURE_DEVICE, T_DEVICE_INFO, T_DEVICE_ACTION, T_UPDATE_BEGIN, T_UPDATE_STATUS = 0x07, 0x08, 0x09, 0x0A, 0x0B
+T_LOG_READ = 0x0C
 T_DISCOVERY, T_HANDSHAKE, T_PING, T_PROBE = 0x20, 0x21, 0x22, 0x23
-T_ACK, T_NACK, T_EPOCH_STARTED, T_LOG, T_EVENT = 0x80, 0x81, 0x82, 0x83, 0x84
+T_ACK, T_NACK, T_EPOCH_STARTED, T_LOG, T_EVENT, T_LOG_DATA = 0x80, 0x81, 0x82, 0x83, 0x84, 0x85
 TYPE_NAMES = {
     T_STATUS: "STATUS", T_CONFIGURE_CAPTURE: "CONFIGURE_CAPTURE", T_START_CAPTURE: "START_CAPTURE",
     T_STOP_CAPTURE: "STOP_CAPTURE", T_RESTART_CAPTURE: "RESTART_CAPTURE", T_CONFIGURE_DEVICE: "CONFIGURE_DEVICE",
     T_DEVICE_INFO: "DEVICE_INFO", T_DEVICE_ACTION: "DEVICE_ACTION", T_UPDATE_BEGIN: "UPDATE_BEGIN",
-    T_UPDATE_STATUS: "UPDATE_STATUS", T_DISCOVERY: "DISCOVERY", T_HANDSHAKE: "HANDSHAKE", T_PING: "PING",
+    T_UPDATE_STATUS: "UPDATE_STATUS", T_LOG_READ: "LOG_READ", T_DISCOVERY: "DISCOVERY", T_HANDSHAKE: "HANDSHAKE", T_PING: "PING",
     T_PROBE: "PROBE", T_ACK: "ACK", T_NACK: "NACK", T_EPOCH_STARTED: "EPOCH_STARTED", T_LOG: "LOG", T_EVENT: "EVENT",
+    T_LOG_DATA: "LOG_DATA",
 }
+LOG_PART_MORE = 0x80
+LOG_PART_INDEX = 0x7F
+
+# Stored logs (hdl repo docs/DIAGNOSTIC_LOGS.md): areas, the log chunk of
+# LOG_READ and LOG_DATA, and the record kinds of the stream.
+LOG_AREA_CURRENT_BOOT = 3
+LOG_CHUNK_END = 0x01
+LOG_CHUNK_HEADER = struct.Struct("<BBIII")  # area, flags, generation, offset, total
+RECORD_LINE = 1
+RECORD_NAMES = {1: "LINE", 2: "BOOT", 3: "FAULT", 4: "GAP"}
 NO_TRAILER_TYPES = (T_DISCOVERY, T_PROBE)
 
 OP_GET, OP_SET, OP_SAVE, OP_RESET = 0, 1, 2, 3
@@ -333,11 +345,118 @@ def load_device_key(args):
 
 # --- Notification formatting ---------------------------------------------------------------------
 
-def format_log(body):
-    conn_id, source, level, dropped, uptime_ms = struct.unpack_from("<IBBHI", body, 0)
-    text, _ = read_str(body, 12)
+def parse_log(body):
+    """A LOG body: the line fields (source, level, dropped, uptime), the part byte and the raw text bytes."""
+    conn_id, source, level, dropped, uptime_ms, part = struct.unpack_from("<IBBHIB", body, 0)
+    length = body[13]
+    if len(body) != 14 + length:
+        raise Fv2Error("LOG length mismatch")
+    return (source, level, dropped, uptime_ms), part, body[14:]
+
+
+def format_log_line(fields, text, note=""):
+    source, level, dropped, uptime_ms = fields
     return (f"LOG   {LOG_SOURCES.get(source, source):<4} {LOG_LEVELS.get(level, level):<5} "
-            f"up={uptime_ms / 1000:.3f}s dropped={dropped}  {text}")
+            f"up={uptime_ms / 1000:.3f}s dropped={dropped}  {text.decode('utf-8', 'replace')}{note}")
+
+
+def format_log(body):
+    fields, part, text = parse_log(body)
+    note = "" if part == 0 else f"  [part {part & LOG_PART_INDEX}{', more' if part & LOG_PART_MORE else ''}]"
+    return format_log_line(fields, text, note)
+
+
+def parse_log_records(stream):
+    """Yields (kind, body) for each whole record of a record stream; a cut record at the end is left out."""
+    offset = 0
+    while offset + 4 <= len(stream):
+        length, kind = struct.unpack_from("<HB", stream, offset)
+        if length < 4 or offset + length > len(stream):
+            return
+        yield kind, stream[offset + 4:offset + length]
+        offset += length
+
+
+def format_log_record(kind, body):
+    if kind == RECORD_LINE and len(body) >= 8:
+        uptime_ms, source, level, dropped = struct.unpack_from("<IBBH", body, 0)
+        return format_log_line((source, level, dropped, uptime_ms), body[8:])
+    return f"==    {RECORD_NAMES.get(kind, kind)} {body.hex()}"
+
+
+def read_log_area(conn, area):
+    """Reads a stored log area with LOG_READ. Returns the generation and the stream as segments: the C5
+    skips bytes its ring overwrote, and each skip starts a new segment at a record boundary."""
+    generation, offset, segments = 0, 0, [bytearray()]
+    while True:
+        result = conn.result(T_LOG_READ, struct.pack("<BII", area, generation, offset))
+        _, flags, generation, start, _total = LOG_CHUNK_HEADER.unpack_from(result, 0)
+        data = result[LOG_CHUNK_HEADER.size:]
+        if start != offset and segments[-1]:
+            segments.append(bytearray())
+        segments[-1] += data
+        offset = start + len(data)
+        if flags & LOG_CHUNK_END or not data:
+            return generation, [bytes(segment) for segment in segments]
+
+
+def print_full_boot_log(conn):
+    """Prints this boot from its first line, then lets the live LOG stream go on without repeating it."""
+    held = []
+    conn.on_notify = held.append
+    generation, segments = read_log_area(conn, LOG_AREA_CURRENT_BOOT)
+    printed = set()
+    print(f"--- this boot from its start (generation {generation}) ---")
+    for index, segment in enumerate(segments):
+        if index:
+            print("==    the ring overwrote lines here")
+        for kind, body in parse_log_records(segment):
+            line = format_log_record(kind, body)
+            printed.add(line)
+            print(line)
+    print("--- live ---", flush=True)
+
+    # Lines logged since the connection came both ways.
+    def show(line):
+        if line not in printed:
+            print(line, flush=True)
+
+    for line in held:
+        show(line)
+    conn.on_notify = show
+
+
+class LogJoiner:
+    """Joins the parts of a long LOG line (protocol/v2/CONTROL_UDP.md); a gap shows the line as incomplete."""
+
+    def __init__(self):
+        self.fields = None
+        self.text = b""
+        self.next_part = 0
+
+    def flush_incomplete(self):
+        if self.fields is None:
+            return []
+        line = format_log_line(self.fields, self.text, "  [incomplete]")
+        self.fields = None
+        return [line]
+
+    def add(self, body):
+        """Returns the lines that are complete after this LOG."""
+        fields, part, text = parse_log(body)
+        index, more = part & LOG_PART_INDEX, bool(part & LOG_PART_MORE)
+        out = []
+        if index == 0 or index != self.next_part or fields != self.fields:
+            out += self.flush_incomplete()
+            if index != 0:
+                return out  # the start of this line was lost
+            self.fields, self.text = fields, b""
+        self.text += text
+        self.next_part = index + 1
+        if not more:
+            out.append(format_log_line(self.fields, self.text))
+            self.fields = None
+        return out
 
 
 def format_event(body):
@@ -482,6 +601,7 @@ class Connection:
         self.pending_pings = {}  # txid -> send time
         self.last_pong = None  # (rtt_s, capture_state, epoch)
         self.last_notify_txid = 0
+        self.log_joiner = LogJoiner()
         self.device_hex = ""
         self.on_notify = lambda text: print(text, flush=True)
 
@@ -519,9 +639,12 @@ class Connection:
             # Only increasing txids: a replayed or reordered copy is dropped.
             if packet.txid > self.last_notify_txid:
                 self.last_notify_txid = packet.txid
-                formatter = format_log if packet.type == T_LOG else format_event
                 try:
-                    self.on_notify(formatter(packet.body))
+                    if packet.type == T_LOG:
+                        for line in self.log_joiner.add(packet.body):
+                            self.on_notify(line)
+                    else:
+                        self.on_notify(format_event(packet.body))
                 except (struct.error, Fv2Error):
                     self.on_notify(f"{TYPE_NAMES[packet.type]} malformed body {packet.body.hex()}")
         elif packet.flags & FLAG_RESPONSE:
@@ -948,6 +1071,8 @@ def follow_update(args, expected):
 
 def cmd_logs(args):
     conn = connect(args)
+    if args.full:
+        print_full_boot_log(conn)
     end = time.monotonic() + args.seconds if args.seconds else float("inf")
     next_ping, last_state = 0.0, None
     try:
@@ -1133,6 +1258,13 @@ def build_vector_messages(inputs):
     requested = [entry_bytes(0x16, 2, 0), entry_bytes(0x18, 2, 8000), entry_bytes(0x19, 2, 32)]
     applied = [entry_bytes(0x16, 2, 0), entry_bytes(0x18, 2, 7963), entry_bytes(0x19, 2, 32)]
     R, RN = FLAG_RESPONSE, FLAG_RESPONSE | FLAG_NACK
+    log_body = lambda source, level, uptime, part, text: (
+        conn1 + struct.pack("<BBHIB", source, level, 0, uptime, part) + bytes([len(text)]) + text)
+    long_line = bytes(0x41 + index % 26 for index in range(300))
+    # A RECORDING of boot 12 holding one LINE record (hdl repo docs/DIAGNOSTIC_LOGS.md).
+    text = b"wifi: beacon timeout"
+    line_record = struct.pack("<HBBIBBH", 12 + len(text), 1, 0, 4567, 0, 1, 0) + text
+    recording_chunk = struct.pack("<BBIII", 1, 1, 12, 0, len(line_record)) + line_record
     messages = {
         "discovery_1": build_packet(T_DISCOVERY, 0, 1, 7, disc_body(c5n1)),
         "probe_any": build_packet(T_PROBE, 0, 1, 1, bytes(8)),
@@ -1157,10 +1289,14 @@ def build_vector_messages(inputs):
                                            conn1 + bytes([OP_SET, 1]) + entry_bytes(0x01, 0xFF, 0), m1),
         "nack_configure_device_1": build_packet(
             T_NACK, RN, 1, 6, conn1 + bytes([T_CONFIGURE_DEVICE, 11, 0]) + encode_str("confirmation required"), m1),
-        "log_1": build_packet(T_LOG, 0, 1, 1,
-                              conn1 + bytes([1, 2]) + struct.pack("<HI", 0, 123456) + encode_str("camera 2 configured"),
-                              m1),
+        "log_1": build_packet(T_LOG, 0, 1, 1, log_body(1, 2, 123456, 0, b"camera 2 configured"), m1),
         "event_1": build_packet(T_EVENT, 0, 1, 2, conn1 + bytes([1]) + struct.pack("<IB", 0xDEADBEEF, 1), m1),
+        "log_part_0": build_packet(T_LOG, 0, 1, 3, log_body(0, 1, 200000, LOG_PART_MORE, long_line[:242]), m1),
+        "log_part_1": build_packet(T_LOG, 0, 1, 4, log_body(0, 1, 200000, 1, long_line[242:]), m1),
+        "log_data_1": build_packet(T_LOG_DATA, 0, 1, 5, conn1 + recording_chunk, m1),
+        "log_read_1": build_packet(T_LOG_READ, 0, 1, 7, conn1 + struct.pack("<BII", 1, 12, 0), m1),
+        "ack_log_read_1": build_packet(T_ACK, R, 1, 7, conn1 + bytes([T_LOG_READ]) + recording_chunk, m1),
+        "log_delivered_1": build_packet(T_DEVICE_ACTION, 0, 1, 8, conn1 + struct.pack("<BBI", 7, 1, 12), m1),
         "discovery_2": build_packet(T_DISCOVERY, 0, 1, 9, disc_body(c5n2)),
         "handshake_session_request": build_packet(
             T_HANDSHAKE, FLAG_MODE | FLAG_ENCRYPT_DATA, 1, 1, hs_body(c5n2, pcn2, session_id),
@@ -1214,7 +1350,8 @@ def run_selftest(vectors_arg):
     test.check("session-mode handshake verifies under the session key",
                verify_packet(parsed["handshake_session_request"], keys["session_key"], LABEL_HANDSHAKE))
     conn1_names = ("handshake_key_accept", "ping_1", "pong_1", "start_1", "epoch_started_1", "ack_configure_1",
-                   "nack_configure_device_1", "log_1", "event_1")
+                   "nack_configure_device_1", "log_1", "event_1", "log_part_0", "log_part_1", "log_data_1",
+                   "log_read_1", "ack_log_read_1", "log_delivered_1")
     test.check("connection 1 messages verify under conn_key_1",
                all(verify_packet(parsed[n], keys["conn_key_1"]) for n in conn1_names))
     test.check("connection 1 messages do not verify under conn_key_2",
@@ -1231,6 +1368,19 @@ def run_selftest(vectors_arg):
     test.check("configure result decodes", entries == [(0x16, 2, 0), (0x18, 2, 7963), (0x19, 2, 32)], str(entries))
     log_text = format_log(parsed["log_1"].body)
     test.check("LOG decodes", "AG32" in log_text and "INFO" in log_text and "123.456" in log_text, log_text)
+    joiner = LogJoiner()
+    joined = joiner.add(parsed["log_part_0"].body) + joiner.add(parsed["log_part_1"].body)
+    long_line = bytes(0x41 + index % 26 for index in range(300)).decode()
+    test.check("LOG parts join into one line", len(joined) == 1 and joined[0].endswith("  " + long_line), str(joined))
+    chunk = parsed["log_data_1"].body[4:]
+    stored = [format_log_record(kind, body) for kind, body in parse_log_records(chunk[LOG_CHUNK_HEADER.size:])]
+    test.check("a log chunk's records decode",
+               len(stored) == 1 and "C5" in stored[0] and "WARN" in stored[0] and stored[0].endswith("wifi: beacon timeout"),
+               str(stored))
+    lost = LogJoiner()
+    lost_lines = lost.add(parsed["log_part_0"].body) + lost.add(parsed["log_1"].body)
+    test.check("a lost last part shows the line as incomplete",
+               len(lost_lines) == 2 and lost_lines[0].endswith("[incomplete]"), str(lost_lines))
     event_text = format_event(parsed["event_1"].body)
     test.check("EVENT decodes", "AG32_REBOOTED" in event_text and "0xDEADBEEF" in event_text, event_text)
     entry = parse_entry("device_name=x", DEVICE_PARAMS)
@@ -1321,6 +1471,7 @@ def build_parser():
     command("update-status", cmd_update_status, "UPDATE_STATUS")
     p = command("logs", cmd_logs, "stay connected and print LOG / EVENT")
     p.add_argument("--seconds", type=float, default=0.0, help="0 = until Ctrl-C")
+    p.add_argument("--full", action="store_true", help="print this boot from its first line first (LOG_READ)")
     p = command("stream", cmd_stream, "receive camera data records")
     p.add_argument("--seconds", type=float, default=0.0, help="0 = until Ctrl-C")
     p.add_argument("--no-start", action="store_true", help="do not send START_CAPTURE / STOP_CAPTURE")
