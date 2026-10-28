@@ -27,6 +27,7 @@
 #include "config_store.hpp"
 #include "control_server.hpp"
 #include "device_key.hpp"
+#include "diag_log.hpp"
 #include "log_ring.hpp"
 #include "self_test.hpp"
 #include "setup_portal.hpp"
@@ -249,6 +250,7 @@ void record_fault(std::uint8_t code) {
     if (!first) return;
 
     ESP_LOGW(TAG, "fault %u recorded (%u since the last factory reset)", (unsigned) code, (unsigned) copy.total);
+    c5::diag_log::record_fault(code);
     store.save_fault(copy);
     if (backend_started) backend.set_fault_record(copy);
 
@@ -709,6 +711,10 @@ extern "C" void app_main() {
     const esp_reset_reason_t reset_reason = esp_reset_reason();
     const std::uint32_t      boots = count_boot(reset_reason);
 
+    // The boot number and the BOOT record come next, and a recording of this
+    // boot starts here when the last boot armed one.
+    c5::diag_log::init(app::firmware_identity(), (std::uint8_t) reset_reason);
+
     led.start();
     // An image on trial shows it from the first frame, not after a blue boot.
     led.set_state(image_on_trial() ? c5::LedState::TRIAL : c5::LedState::BOOTING);
@@ -727,6 +733,10 @@ extern "C" void app_main() {
     }
 
     fault_record = store.load_fault();
+
+    // A panic, watchdog or brownout reset is recorded now, with what the
+    // panic handler kept.
+    if (const std::uint8_t reset_fault = c5::diag_log::reset_fault(); reset_fault != 0U) record_fault(reset_fault);
     take_update_record(image_on_trial());
 
     // A requested setup mode wins; otherwise a crash loop leads there. The

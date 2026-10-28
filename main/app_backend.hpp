@@ -95,6 +95,7 @@ public:
     std::size_t device_info(std::uint8_t* out, std::size_t capacity) override;
     void        update_begin(const std::uint8_t* body, std::size_t body_bytes, c5::CommandResult& result) override;
     std::size_t update_status(std::uint8_t* out, std::size_t capacity) override;
+    void        diag_action(const std::uint8_t* args, std::size_t args_bytes, c5::CommandResult& result) override;
     void        capture_state(std::uint8_t& state, std::uint16_t& epoch) override;
     std::uint8_t data_encryption() override;
     bool         discovery_enabled() override;

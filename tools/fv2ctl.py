@@ -79,7 +79,7 @@ LOG_PART_INDEX = 0x7F
 
 # Stored logs (hdl repo docs/DIAGNOSTIC_LOGS.md): areas, the log chunk of
 # LOG_READ and LOG_DATA, and the record kinds of the stream.
-LOG_AREA_CURRENT_BOOT = 3
+LOG_AREAS = {"faults": 0, "recording": 1, "previous": 2, "current": 3}
 LOG_CHUNK_END = 0x01
 LOG_CHUNK_HEADER = struct.Struct("<BBIII")  # area, flags, generation, offset, total
 RECORD_LINE = 1
@@ -96,7 +96,8 @@ CONFIRM_VALUE = 0x4D524643  # "CFRM" as a little-endian u32
 
 A_REBOOT, A_REBOOT_AG32, A_ENTER_SETUP, A_FACTORY_RESET, A_LIST_SESSIONS, A_REVOKE_SESSION = 1, 2, 3, 4, 5, 6
 ACTIONS = {"reboot": A_REBOOT, "reboot-ag32": A_REBOOT_AG32, "enter-setup": A_ENTER_SETUP,
-           "factory-reset": A_FACTORY_RESET}
+           "factory-reset": A_FACTORY_RESET, "record-next-boot": 8, "cancel-recording": 8, "clear-logs": 9,
+           "test-panic": 10, "test-watchdog": 10}
 
 REASONS = {
     0: "OK", 1: "BAD_PROOF", 2: "UNKNOWN_SESSION", 3: "STALE_NONCE", 4: "WRONG_DEVICE", 5: "UNSUPPORTED",
@@ -108,7 +109,10 @@ PHY_MODES = {0: "11a", 1: "HT20", 2: "HT40", 3: "VHT20", 4: "HE20", 5: "11b/g", 
 LOG_SOURCES = {0: "C5", 1: "AG32"}
 LOG_LEVELS = {0: "ERROR", 1: "WARN", 2: "INFO", 3: "DEBUG"}
 FAULT_CODES = {0: "none", 1: "crash loop", 2: "Wi-Fi station failure", 3: "AG32 unreachable",
-               4: "AG32 programming failed", 5: "camera fault", 6: "capture fault loop", 7: "no Wi-Fi credentials"}
+               4: "AG32 programming failed", 5: "camera fault", 6: "capture fault loop", 7: "no Wi-Fi credentials",
+               8: "panic", 9: "watchdog reset", 10: "brownout"}
+LOG_FLAGS = ("recording armed for the next boot", "this boot is being recorded", "a recording of an earlier boot is stored",
+             "recording area full", "recording area being erased")
 
 LABEL_SESSION_KEY = b"FV2SK"
 LABEL_CONN_KEY = b"FV2CK"
@@ -378,9 +382,29 @@ def parse_log_records(stream):
 
 
 def format_log_record(kind, body):
-    if kind == RECORD_LINE and len(body) >= 8:
-        uptime_ms, source, level, dropped = struct.unpack_from("<IBBH", body, 0)
-        return format_log_line((source, level, dropped, uptime_ms), body[8:])
+    try:
+        if kind == RECORD_LINE:
+            uptime_ms, source, level, dropped = struct.unpack_from("<IBBH", body, 0)
+            return format_log_line((source, level, dropped, uptime_ms), body[8:])
+        if kind == 2:  # BOOT
+            boot, reason, flags = struct.unpack_from("<IBB", body, 0)
+            c5_version, offset = read_str(body, 8)
+            ag32_version, offset = read_str(body, offset)
+            device_id = body[offset:offset + 8].hex()
+            recorded = ", recorded to flash" if flags & 1 else ""
+            return (f"==    BOOT #{boot}, reset reason {reason}{recorded}, C5 {c5_version}"
+                    f"{', AG32 ' + ag32_version if ag32_version else ''}, device {device_id}")
+        if kind == 3:  # FAULT
+            boot, uptime_ms, code, reason, pc, cause, value = struct.unpack_from("<IIBBxxIII", body, 0)
+            version, _ = read_str(body, 24)
+            panic = f", pc 0x{pc:08X} mcause 0x{cause:08X} mtval 0x{value:08X}" if pc or cause or value else ""
+            return (f"==    FAULT {code} ({FAULT_CODES.get(code, '?')}) in boot #{boot} at {uptime_ms / 1000:.3f} s"
+                    f"{panic}, C5 {version}")
+        if kind == 4:  # GAP
+            lines, lost = struct.unpack_from("<II", body, 0)
+            return f"==    GAP: {lost} bytes{f', {lines} lines' if lines else ''} lost here"
+    except (struct.error, Fv2Error):
+        pass
     return f"==    {RECORD_NAMES.get(kind, kind)} {body.hex()}"
 
 
@@ -400,13 +424,14 @@ def read_log_area(conn, area):
             return generation, [bytes(segment) for segment in segments]
 
 
-def print_full_boot_log(conn):
-    """Prints this boot from its first line, then lets the live LOG stream go on without repeating it."""
+def print_full_boot_log(conn, area_name="current"):
+    """Prints a stored log area (this boot from its first line by default), then lets the live LOG stream go on
+    without repeating it."""
     held = []
     conn.on_notify = held.append
-    generation, segments = read_log_area(conn, LOG_AREA_CURRENT_BOOT)
+    generation, segments = read_log_area(conn, LOG_AREAS[area_name])
     printed = set()
-    print(f"--- this boot from its start (generation {generation}) ---")
+    print(f"--- {area_name} log, generation {generation} ---")
     for index, segment in enumerate(segments):
         if index:
             print("==    the ring overwrote lines here")
@@ -887,6 +912,8 @@ def cmd_info(args):
     ag32_version, offset = read_str(result, offset)
     name, offset = read_str(result, offset)
     flags = result[offset] if offset < len(result) else 0
+    boot_number, log_flags = struct.unpack_from("<IB", result, offset + 1) if offset + 6 <= len(result) else (0, 0)
+    logs = [text for bit, text in enumerate(LOG_FLAGS) if log_flags >> bit & 1]
     image = [text for bit, text in enumerate(("on trial (self-test)", "earlier image rolled back",
                                               "AG32 programmed this boot", "external debug probe active"))
              if flags >> bit & 1]
@@ -895,7 +922,8 @@ def cmd_info(args):
           f"AG32 UART ctl    v{uart_version}, boot_id 0x{boot_id:08X}\nC5 uptime        {uptime} s\n"
           f"reset reason     {reset_reason}\n"
           f"last fault       {fault} ({FAULT_CODES.get(fault, '?')}), {fault_count} since factory reset\n"
-          f"image            {', '.join(image) or 'confirmed'}")
+          f"image            {', '.join(image) or 'confirmed'}\n"
+          f"boot number      {boot_number}\nlogs             {', '.join(logs) or 'no recording'}")
 
 
 STATUS_FORMAT = "<BHB12I3BbBBI"  # offsets 0..61 of the STATUS result, no padding
@@ -976,6 +1004,16 @@ def cmd_action(args):
             print("cancelled")
             return 1
         extra = struct.pack("<I", CONFIRM_VALUE)
+    elif args.action == "clear-logs":
+        if not args.yes and input("Erase the fault history, the recording and the previous boot log? [y/N] ").strip().lower() != "y":
+            print("cancelled")
+            return 1
+        extra = struct.pack("<I", CONFIRM_VALUE)
+    elif args.action in ("record-next-boot", "cancel-recording"):
+        extra = bytes([args.action == "record-next-boot"])
+    elif args.action in ("test-panic", "test-watchdog"):
+        # Needs DEBUG_ENABLE: fv2ctl device set debug_enable=1
+        extra = bytes([args.action == "test-watchdog"])
     conn = connect(args)
     conn.result(T_DEVICE_ACTION, bytes([ACTIONS[args.action]]) + extra)
     print(f"{args.action}: ACK")
@@ -1071,8 +1109,8 @@ def follow_update(args, expected):
 
 def cmd_logs(args):
     conn = connect(args)
-    if args.full:
-        print_full_boot_log(conn)
+    if args.full or args.area != "current":
+        print_full_boot_log(conn, args.area)
     end = time.monotonic() + args.seconds if args.seconds else float("inf")
     next_ping, last_state = 0.0, None
     try:
@@ -1463,7 +1501,7 @@ def build_parser():
     p.add_argument("session", nargs="?", help="SESSION_ID_HEX, or `others` (default)")
     p = command("action", cmd_action, "DEVICE_ACTION")
     p.add_argument("action", choices=ACTIONS)
-    p.add_argument("--yes", action="store_true", help="skip the factory-reset prompt")
+    p.add_argument("--yes", action="store_true", help="skip the factory-reset and clear-logs prompts")
     p = command("update", cmd_update, "send a C5 application image (UPDATE_BEGIN and TCP)")
     p.add_argument("image", help="the C5 build's facial_v2.bin")
     p.add_argument("--reboot", action="store_true", help="DEVICE_ACTION REBOOT once the image is ready")
@@ -1472,6 +1510,8 @@ def build_parser():
     p = command("logs", cmd_logs, "stay connected and print LOG / EVENT")
     p.add_argument("--seconds", type=float, default=0.0, help="0 = until Ctrl-C")
     p.add_argument("--full", action="store_true", help="print this boot from its first line first (LOG_READ)")
+    p.add_argument("--area", choices=("current", "previous", "recording", "faults"), default="current",
+                   help="the stored log to print first (implies --full)")
     p = command("stream", cmd_stream, "receive camera data records")
     p.add_argument("--seconds", type=float, default=0.0, help="0 = until Ctrl-C")
     p.add_argument("--no-start", action="store_true", help="do not send START_CAPTURE / STOP_CAPTURE")

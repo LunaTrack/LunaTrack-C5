@@ -35,6 +35,10 @@ constexpr std::uint8_t ACTION_ENTER_SETUP = 3U;
 constexpr std::uint8_t ACTION_FACTORY_RESET = 4U;
 constexpr std::uint8_t ACTION_LIST_SESSIONS = 5U;
 constexpr std::uint8_t ACTION_REVOKE_SESSION = 6U;
+constexpr std::uint8_t ACTION_LOG_DELIVERED = 7U;
+constexpr std::uint8_t ACTION_RECORD_NEXT_BOOT = 8U;
+constexpr std::uint8_t ACTION_CLEAR_LOGS = 9U;
+constexpr std::uint8_t ACTION_TEST_FAULT = 10U;
 
 constexpr std::uint8_t EVENT_AG32_REBOOTED = 1U;
 constexpr std::uint8_t EVENT_CAPTURE_STATE = 2U;
@@ -132,6 +136,11 @@ public:
     virtual bool supports_setup() = 0;
     virtual void enter_setup() = 0;
     virtual void factory_reset() = 0;
+
+    // The diagnostic DEVICE_ACTIONs LOG_DELIVERED, RECORD_NEXT_BOOT, CLEAR_LOGS
+    // and TEST_FAULT (args from the action byte on, length already checked),
+    // handled at once. A TEST_FAULT crash comes after the ACK went out.
+    virtual void diag_action(const std::uint8_t* args, std::size_t args_bytes, CommandResult& result) = 0;
 
     // DEVICE_ACTION REBOOT, called after the ACK went out. The backend restarts
     // shortly after, once it has recorded what a waiting update needs.

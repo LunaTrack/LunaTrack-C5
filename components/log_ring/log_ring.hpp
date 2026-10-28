@@ -58,6 +58,7 @@ struct Line {
 struct Extent {
     bool          valid = false; // the slot holds a boot
     std::uint32_t serial = 0U;   // boots in a row that found PSRAM intact
+    std::uint32_t boot_number = 0U;
     std::uint32_t pinned_end = 0U;
     std::uint32_t ring_oldest = 0U; // bytes from pinned_end up to here are gone
     std::uint32_t end = 0U;         // offset after the last record
@@ -82,10 +83,6 @@ void push(Source        source,
 // Adds a complete record (BOOT, FAULT, GAP) whose header is filled in.
 void append(const std::uint8_t* record, std::size_t bytes);
 
-// Writes the PSRAM cache back so the slots survive the coming reset. Safe in
-// the panic handler.
-void flush();
-
 // The position the next record gets. A reader that starts here sees only
 // records added from now on.
 Cursor head();
@@ -100,6 +97,18 @@ bool read(Cursor& cursor, Line& line, std::uint32_t& skipped);
 // still kept if offset fell into the overwritten part, which moves offset
 // there. Returns the number of bytes copied, 0 at the end.
 std::size_t read_stream(Slot slot, std::uint32_t& offset, std::uint8_t* out, std::size_t capacity);
+
+// Like read_stream(), but copies whole records only, so offset must start a
+// record: 0, or the last call's offset plus the bytes it returned. As in
+// read_stream(), offset moves only past overwritten bytes, never past the
+// copy. Returns 0 when not even one record fits capacity or none is there yet.
+std::size_t read_records(Slot slot, std::uint32_t& offset, std::uint8_t* out, std::size_t capacity);
+
+// Names this boot's slot with its boot number (hdl repo docs/DIAGNOSTIC_LOGS.md).
+void set_boot_number(std::uint32_t boot_number);
+
+// Drops the previous boot's slot (CLEAR_LOGS).
+void forget_previous();
 
 Extent extent(Slot slot);
 

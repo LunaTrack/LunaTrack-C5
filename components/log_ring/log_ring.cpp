@@ -1,8 +1,9 @@
 #include "log_ring.hpp"
 
-#include <esp32c5/rom/cache.h>
 #include <esp_attr.h>
+#include <esp_cache.h>
 #include <esp_log.h>
+#include <esp_rom_sys.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
@@ -18,8 +19,9 @@ namespace c5::log_ring {
 
 namespace {
 
+constexpr char          TAG[] = "log_ring";
 constexpr std::uint32_t MAGIC = 0x474C3543U; // "C5LG"
-constexpr std::uint16_t VERSION = 1U;
+constexpr std::uint16_t VERSION = 3U;
 constexpr std::uint16_t STATE_CURRENT = 1U;
 constexpr std::uint16_t STATE_PREVIOUS = 2U;
 
@@ -53,6 +55,7 @@ struct Header {
     std::uint32_t ring_oldest_index;
     std::uint32_t end;
     std::uint32_t end_index;
+    std::uint32_t boot_number; // from the diag partition, 0 until it is known
 };
 
 struct SlotMemory {
@@ -61,8 +64,16 @@ struct SlotMemory {
     std::uint8_t ring[RING_BYTES];
 };
 
-// Neither cleared at start-up nor touched by the PSRAM memory test.
-EXT_RAM_NOINIT_ATTR SlotMemory slots[2];
+// Neither cleared at start-up nor touched by the PSRAM memory test. The PSRAM
+// driver does write a test word at PSRAM address 0 at every start-up, and the
+// noinit section starts there, so the slots begin one cache line later.
+struct NoinitArea {
+    std::uint8_t driver_test_word[64];
+    SlotMemory   slots[2];
+};
+
+EXT_RAM_NOINIT_ATTR NoinitArea noinit;
+SlotMemory (&slots)[2] = noinit.slots;
 
 portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 SlotMemory*  current = nullptr;
@@ -95,14 +106,17 @@ void write_le32(std::uint8_t* bytes, std::uint32_t value) {
 
 // Whether a slot found in PSRAM at boot is one this firmware wrote. After a
 // power cycle PSRAM holds noise, which fails here.
-bool consistent(const Header& header) {
-    if (header.magic != MAGIC || header.version != VERSION) return false;
-    if (header.state != STATE_CURRENT && header.state != STATE_PREVIOUS) return false;
-    if (header.pinned_end > PINNED_BYTES || header.pinned_count > header.end_index) return false;
-    if (header.ring_oldest < header.pinned_end || header.ring_oldest > header.end) return false;
-    if (header.end - header.ring_oldest > RING_BYTES) return false;
-    if (header.ring_oldest_index < header.pinned_count || header.ring_oldest_index > header.end_index) return false;
-    return header.pinned_open == 0U || header.end == header.pinned_end;
+// Returns why not, or nullptr for a slot that passes.
+const char* rejection(const Header& header) {
+    if (header.magic != MAGIC) return "no magic";
+    if (header.version != VERSION) return "other version";
+    if (header.state != STATE_CURRENT && header.state != STATE_PREVIOUS) return "bad state";
+    if (header.pinned_end > PINNED_BYTES || header.pinned_count > header.end_index) return "bad pinned area";
+    if (header.ring_oldest < header.pinned_end || header.ring_oldest > header.end) return "bad ring start";
+    if (header.end - header.ring_oldest > RING_BYTES) return "ring overfull";
+    if (header.ring_oldest_index < header.pinned_count || header.ring_oldest_index > header.end_index) return "bad record index";
+    if (header.pinned_open != 0U && header.end != header.pinned_end) return "open pinned area overrun";
+    return nullptr;
 }
 
 // A record never crosses from the pinned area into the ring, so a copy stays
@@ -165,6 +179,54 @@ std::uint32_t reserve(std::size_t bytes) {
         header.ring_oldest_index++;
     }
     return header.end;
+}
+
+// PSRAM a write touched: up to two pieces of a record (the ring wraps) and
+// the header. The C5 caches PSRAM and does not write the cache back on a
+// reset, so each append is written back at once and a reset of any kind,
+// panic included, finds the slot as it was.
+struct Written {
+    const void* address[3] = {};
+    std::size_t bytes[3] = {};
+};
+
+// Where a record of bytes at offset lies; caller holds the lock.
+Written written_by(std::uint32_t offset, std::size_t bytes) {
+    const Header& header = current->header;
+    Written       written;
+
+    if (header.pinned_open != 0U || offset < header.pinned_end) {
+        written.address[0] = current->pinned + offset;
+        written.bytes[0] = bytes;
+    } else {
+        const std::size_t position = (offset - header.pinned_end) % RING_BYTES;
+        const std::size_t first = bytes < RING_BYTES - position ? bytes : RING_BYTES - position;
+
+        written.address[0] = current->ring + position;
+        written.bytes[0] = first;
+        written.address[1] = current->ring;
+        written.bytes[1] = bytes - first;
+    }
+    written.address[2] = &current->header;
+    written.bytes[2] = sizeof(Header);
+    return written;
+}
+
+// Outside the lock: msync may wait for the cache. A failure is reported once,
+// straight to the console: a log line from here would come back through the hook.
+void write_back(const Written& written) {
+    static std::atomic<bool> reported { false };
+
+    for (std::size_t piece = 0U; piece < 3U; piece++) {
+        if (written.bytes[piece] == 0U) continue;
+
+        const esp_err_t error = esp_cache_msync(const_cast<void*>(written.address[piece]),
+                                                written.bytes[piece],
+                                                ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+
+        if (error != ESP_OK && !reported.exchange(true))
+            esp_rom_printf("log_ring: PSRAM write-back failed (%s) at %p\n", esp_err_to_name(error), written.address[piece]);
+    }
 }
 
 // Publishes a record written at offset. Caller holds the lock.
@@ -238,7 +300,11 @@ void store_line(Source        source,
     copy_in(*current, offset + LINE_HEADER_BYTES, text, keep);
     if (cut) copy_in(*current, offset + LINE_HEADER_BYTES + (std::uint32_t) keep, CUT_MARK, CUT_MARK_BYTES);
     commit(offset, bytes);
+
+    const Written written = written_by(offset, bytes);
     portEXIT_CRITICAL(&lock);
+
+    write_back(written);
 }
 
 std::uint8_t level_of(char letter) {
@@ -328,10 +394,6 @@ int ring_vprintf(const char* format, va_list arguments) {
     return console(format, arguments);
 }
 
-void flush_on_shutdown() {
-    flush();
-}
-
 void init_current(std::uint32_t serial) {
     Header& header = current->header;
 
@@ -353,12 +415,16 @@ void install() {
 
     // The slot the last boot wrote becomes the previous boot; the other one is
     // reused. With neither intact the last boot ended in a power cycle.
-    int found = -1;
+    // The headers as found, for the report below: this boot changes them.
+    const Header found_headers[2] = { slots[0].header, slots[1].header };
+    const char*  rejected[2] = { rejection(found_headers[0]), rejection(found_headers[1]) };
+    int          found = -1;
 
     for (int index = 0; index < 2; index++) {
-        const Header& header = slots[index].header;
+        const Header& header = found_headers[index];
 
-        if (consistent(header) && header.state == STATE_CURRENT && (found < 0 || header.serial > slots[found].header.serial))
+        if (rejected[index] == nullptr && header.state == STATE_CURRENT
+            && (found < 0 || header.serial > found_headers[found].serial))
             found = index;
     }
 
@@ -374,11 +440,43 @@ void install() {
         init_current(1U);
     }
 
+    // Both headers changed: one is now the previous boot, the other starts over.
+    esp_cache_msync(slots, sizeof(Header), ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+    esp_cache_msync(&slots[1].header, sizeof(Header), ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+
     format_lock = xSemaphoreCreateMutex();
-    esp_register_shutdown_handler(flush_on_shutdown);
     // A line logged while the hook goes in must find a console already.
     console = vprintf;
     console = esp_log_set_vprintf(ring_vprintf);
+
+    // What PSRAM held, so a missing previous boot log can be told apart from
+    // a power cycle, which leaves noise in both headers.
+    if (previous != nullptr) {
+        ESP_LOGI(TAG,
+                 "boot log in slot %d; previous boot #%u kept in slot %d, %u bytes",
+                 found ^ 1,
+                 (unsigned) previous->header.boot_number,
+                 found,
+                 (unsigned) previous->header.end);
+    } else {
+        ESP_LOGI(TAG, "boot log in slot 0; no previous boot log");
+    }
+    for (int index = 0; index < 2; index++) {
+        const Header& header = found_headers[index];
+
+        ESP_LOGI(TAG,
+                 "slot %d as found: %s; magic 0x%08x version %u state %u serial %u boot %u end %u pinned %u%s",
+                 index,
+                 rejected[index] != nullptr ? rejected[index] : "intact",
+                 (unsigned) header.magic,
+                 (unsigned) header.version,
+                 (unsigned) header.state,
+                 (unsigned) header.serial,
+                 (unsigned) header.boot_number,
+                 (unsigned) header.end,
+                 (unsigned) header.pinned_end,
+                 header.pinned_open != 0U ? " open" : "");
+    }
 }
 
 void end_boot_phase(std::uint32_t delay_ms) {
@@ -426,12 +524,11 @@ void append(const std::uint8_t* record, std::size_t bytes) {
 
     copy_in(*current, offset, record, bytes);
     commit(offset, bytes);
-    portEXIT_CRITICAL(&lock);
-}
 
-void flush() {
-    // The C5 does not write the PSRAM cache back on a reset.
-    Cache_WriteBack_All();
+    const Written written = written_by(offset, bytes);
+    portEXIT_CRITICAL(&lock);
+
+    write_back(written);
 }
 
 Cursor head() {
@@ -512,6 +609,54 @@ std::size_t read_stream(Slot slot, std::uint32_t& offset, std::uint8_t* out, std
     return bytes;
 }
 
+std::size_t read_records(Slot slot, std::uint32_t& offset, std::uint8_t* out, std::size_t capacity) {
+    SlotMemory* const memory = slot == SLOT_CURRENT ? current : previous;
+
+    if (memory == nullptr) return 0U;
+
+    portENTER_CRITICAL(&lock);
+    const Header& header = memory->header;
+
+    if (offset >= header.pinned_end && offset < header.ring_oldest) offset = header.ring_oldest;
+
+    // Whole records only, and one region per call, as in read_stream().
+    const std::uint32_t limit = offset < header.pinned_end ? header.pinned_end : header.end;
+    std::uint32_t       at = offset;
+
+    while (at < limit) {
+        std::uint8_t length_bytes[2];
+
+        copy_out(*memory, at, length_bytes, sizeof(length_bytes));
+
+        const std::uint16_t length = read_le16(length_bytes);
+
+        if (length < RECORD_HEADER_BYTES || at + length > limit || at + length - offset > capacity) break;
+        at += length;
+    }
+
+    const std::size_t bytes = at - offset;
+
+    if (bytes != 0U) copy_out(*memory, offset, out, bytes);
+    portEXIT_CRITICAL(&lock);
+
+    return bytes;
+}
+
+void set_boot_number(std::uint32_t boot_number) {
+    if (current == nullptr) return;
+
+    portENTER_CRITICAL(&lock);
+    current->header.boot_number = boot_number;
+    portEXIT_CRITICAL(&lock);
+}
+
+void forget_previous() {
+    portENTER_CRITICAL(&lock);
+    if (previous != nullptr) previous->header.magic = 0U;
+    previous = nullptr;
+    portEXIT_CRITICAL(&lock);
+}
+
 Extent extent(Slot slot) {
     const SlotMemory* const memory = slot == SLOT_CURRENT ? current : previous;
     Extent                  result;
@@ -523,6 +668,7 @@ Extent extent(Slot slot) {
 
     result.valid = true;
     result.serial = header.serial;
+    result.boot_number = header.boot_number;
     result.pinned_end = header.pinned_end;
     result.ring_oldest = header.ring_oldest;
     result.end = header.end;

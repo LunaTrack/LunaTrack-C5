@@ -6,7 +6,10 @@
 #include <esp_ota_ops.h>
 #include <esp_system.h>
 #include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 
@@ -14,6 +17,7 @@
 #include "build_identity.hpp"
 #include "bytes.hpp"
 #include "control_server.hpp"
+#include "diag_log.hpp"
 #include "self_test.hpp"
 #include "spi_receiver.hpp"
 #include "status_led.hpp"
@@ -93,7 +97,14 @@ constexpr std::size_t UART_CONTROL_FORMAT_ERRORS = 35U;
 constexpr std::size_t UART_CAMERA_STATUS = 39U;
 
 // DEVICE_INFO: the fixed part, then three strings of at most 32 bytes.
-constexpr std::size_t DEVICE_INFO_MAX_BYTES = 29U + 3U * 33U + 1U;
+// DEVICE_ACTION TEST_FAULT: the kinds, and how long the ACK has to get out.
+constexpr std::uint8_t  TEST_FAULT_PANIC = 0U;
+constexpr std::uint8_t  TEST_FAULT_WATCHDOG = 1U;
+constexpr std::uint32_t TEST_FAULT_DELAY_MS = 200U;
+constexpr std::uint32_t TEST_FAULT_STACK_BYTES = 4096U;
+constexpr UBaseType_t   TEST_FAULT_PRIORITY = 5U;
+
+constexpr std::size_t DEVICE_INFO_MAX_BYTES = 29U + 3U * 33U + 1U + 4U + 1U;
 constexpr std::size_t VERSION_MAX_BYTES = 32U;
 
 const NumericParam* find_param(std::uint8_t param) {
@@ -214,6 +225,42 @@ bool valid_utf8(const std::uint8_t* text, std::size_t length) {
     }
 
     return true;
+}
+
+// TEST_FAULT, in a task of its own: it waits until the ACK is out, then
+// crashes the C5 on purpose.
+void test_fault_task(void* kind) {
+    vTaskDelay(pdMS_TO_TICKS(TEST_FAULT_DELAY_MS));
+
+    if ((std::uintptr_t) kind == TEST_FAULT_PANIC) {
+        // An illegal instruction, which faults whatever the memory protection
+        // setting (a load from address 0 faults only with it on). Not
+        // __builtin_trap(): that is an ebreak, which an attached OpenOCD takes
+        // as a breakpoint, so the panic handler never runs.
+        ESP_LOGE(TAG, "TEST_FAULT: illegal instruction now");
+        vTaskDelay(pdMS_TO_TICKS(20));
+        __asm__ volatile("unimp");
+    }
+
+    // Nothing runs with interrupts off, so the interrupt watchdog resets the
+    // chip. Not with OpenOCD attached: it turns the watchdogs off.
+    ESP_LOGE(TAG, "TEST_FAULT: interrupts off until the watchdog resets the C5");
+    vTaskDelay(pdMS_TO_TICKS(20));
+    portDISABLE_INTERRUPTS();
+    while (true) {
+    }
+}
+
+void schedule_test_fault(std::uint8_t kind) {
+    ESP_LOGW(TAG, "TEST_FAULT %u in %u ms", (unsigned) kind, (unsigned) TEST_FAULT_DELAY_MS);
+    if (xTaskCreate(test_fault_task,
+                    "test_fault",
+                    TEST_FAULT_STACK_BYTES,
+                    (void*) (std::uintptr_t) kind,
+                    TEST_FAULT_PRIORITY,
+                    nullptr)
+        != pdPASS)
+        ESP_LOGE(TAG, "TEST_FAULT: cannot start its task");
 }
 
 } // namespace
@@ -386,6 +433,55 @@ void AppBackend::update_begin(const std::uint8_t* body, std::size_t body_bytes, 
     std::memcpy(result.result + 2, token, sizeof(token));
     result.result_bytes = 2U + sizeof(token);
     std::memset(token, 0, sizeof(token));
+}
+
+void AppBackend::diag_action(const std::uint8_t* args, std::size_t args_bytes, c5::CommandResult& result) {
+    result = c5::CommandResult {};
+
+    if (args[0] == c5::ACTION_TEST_FAULT) {
+        if (!this->debug_now.load()) {
+            result = c5::CommandResult::nack(c5::REASON_DENIED, 0xFFU, "needs DEBUG_ENABLE");
+        } else if (args[1] > TEST_FAULT_WATCHDOG) {
+            result = c5::CommandResult::nack(c5::REASON_INVALID_PARAM, 0xFFU, "kind is 0 or 1");
+        } else {
+            schedule_test_fault(args[1]);
+        }
+        return;
+    }
+
+    if (args[0] == c5::ACTION_LOG_DELIVERED) {
+        if (!c5::diag_log::mark_delivered(args[1], read_le32(args + 2)))
+            result = c5::CommandResult::nack(c5::REASON_INVALID_PARAM, 0xFFU, "not a current pushed area");
+        return;
+    }
+
+    if (args[0] == c5::ACTION_CLEAR_LOGS && read_le32(args + 1) != c5::CONFIRM_VALUE) {
+        result = c5::CommandResult::nack(c5::REASON_DENIED, 0xFFU, "confirmation required");
+        return;
+    }
+    if (args[0] == c5::ACTION_RECORD_NEXT_BOOT && args[1] > 1U) {
+        result = c5::CommandResult::nack(c5::REASON_INVALID_PARAM, 0xFFU, "arm is 0 or 1");
+        return;
+    }
+
+    // Both erase flash, which stalls the C5 for long enough to overrun the
+    // AG32 queues while capture runs.
+    std::uint8_t  state = app::CAPTURE_STOPPED;
+    std::uint16_t epoch = 0U;
+
+    this->capture_state(state, epoch);
+    if (this->updating()) {
+        result = c5::CommandResult::nack(c5::REASON_UPDATE_ACTIVE, 0xFFU, "an update is in progress");
+        return;
+    }
+    if (state != app::CAPTURE_STOPPED) {
+        result = c5::CommandResult::nack(c5::REASON_INVALID_STATE, 0xFFU, "stop capture first");
+        return;
+    }
+
+    const bool done = args[0] == c5::ACTION_CLEAR_LOGS ? c5::diag_log::clear() : c5::diag_log::arm(args[1] != 0U);
+
+    if (!done) result = c5::CommandResult::nack(c5::REASON_INVALID_STATE, 0xFFU, "this boot is being recorded");
 }
 
 std::size_t AppBackend::update_status(std::uint8_t* out, std::size_t capacity) {
@@ -925,6 +1021,11 @@ std::size_t AppBackend::device_info(std::uint8_t* out, std::size_t capacity) {
     if (this->manager->programmed_this_boot()) flags |= 0x04U;
     if (this->manager->debugger_active()) flags |= 0x08U;
     out[length++] = flags;
+
+    // The boot number and the log flags (docs/DIAGNOSTIC_LOGS.md in the hdl repo).
+    write_le32(out + length, c5::diag_log::boot_number());
+    length += 4U;
+    out[length++] = c5::diag_log::flags();
     return length;
 }
 

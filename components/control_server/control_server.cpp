@@ -18,6 +18,7 @@
 #include <cstring>
 
 #include "config_store.hpp"
+#include "diag_log.hpp"
 #include "discovery.hpp"
 #include "fv2_crypto.hpp"
 #include "log_ring.hpp"
@@ -114,10 +115,6 @@ constexpr std::size_t  LOG_READ_BYTES = 9U;
 constexpr std::size_t  LOG_CHUNK_HEADER_BYTES = 14U;
 constexpr std::size_t  LOG_CHUNK_DATA_BYTES = MAX_RESULT_BYTES - LOG_CHUNK_HEADER_BYTES;
 constexpr std::uint8_t LOG_CHUNK_END = 0x01U;
-constexpr std::uint8_t LOG_AREA_FAULTS = 0U;
-constexpr std::uint8_t LOG_AREA_RECORDING = 1U;
-constexpr std::uint8_t LOG_AREA_PREVIOUS_BOOT = 2U;
-constexpr std::uint8_t LOG_AREA_CURRENT_BOOT = 3U;
 constexpr std::size_t  POST_QUEUE_LENGTH = 8U;
 
 constexpr std::uint32_t IDLE_UNKNOWN = 0xFFFFFFFFU;
@@ -1052,6 +1049,17 @@ void handle_device_action(std::uint32_t txid, const std::uint8_t* args, std::siz
         revoke_session(txid, args + 1);
         break;
 
+    case ACTION_LOG_DELIVERED:
+    case ACTION_RECORD_NEXT_BOOT:
+    case ACTION_CLEAR_LOGS:
+    case ACTION_TEST_FAULT: {
+        CommandResult outcome;
+
+        server.backend->diag_action(args, args_bytes, outcome);
+        respond_result(txid, PC_DEVICE_ACTION, outcome);
+        break;
+    }
+
     default:
         respond_nack(txid, PC_DEVICE_ACTION, REASON_UNSUPPORTED, NO_DETAIL, "unknown action");
         break;
@@ -1062,35 +1070,17 @@ void handle_device_action(std::uint32_t txid, const std::uint8_t* args, std::siz
 // which holds MAX_RESULT_BYTES. Returns its length, or 0 for an unknown area or
 // a nonzero generation the area does not hold.
 std::size_t log_chunk(std::uint8_t area, std::uint32_t generation, std::uint32_t offset, std::uint8_t* out) {
-    std::uint32_t held = 0U;
-    std::uint32_t total = 0U;
-    std::size_t   data_bytes = 0U;
+    diag_log::Chunk chunk;
 
-    if (area == LOG_AREA_PREVIOUS_BOOT || area == LOG_AREA_CURRENT_BOOT) {
-        const log_ring::Slot slot = area == LOG_AREA_CURRENT_BOOT ? log_ring::SLOT_CURRENT : log_ring::SLOT_PREVIOUS;
-
-        // Until the diag partition keeps boot_number, the slot serial names the boot.
-        held = log_ring::extent(slot).serial;
-        if (generation != 0U && generation != held) return 0U;
-
-        data_bytes = log_ring::read_stream(slot, offset, out + LOG_CHUNK_HEADER_BYTES, LOG_CHUNK_DATA_BYTES);
-
-        // The end after the copy, so a growing area never ends before the data.
-        total = log_ring::extent(slot).end;
-    } else if (area == LOG_AREA_FAULTS || area == LOG_AREA_RECORDING) {
-        // Neither is kept yet; both are empty.
-        if (generation != 0U) return 0U;
-    } else {
-        return 0U;
-    }
+    if (!diag_log::read_area(area, generation, offset, out + LOG_CHUNK_HEADER_BYTES, LOG_CHUNK_DATA_BYTES, chunk)) return 0U;
 
     // area, flags, generation, offset, total, data.
     out[0] = area;
-    out[1] = offset + data_bytes >= total ? LOG_CHUNK_END : 0U;
-    write_le32(out + 2, held);
-    write_le32(out + 6, offset);
-    write_le32(out + 10, total);
-    return LOG_CHUNK_HEADER_BYTES + data_bytes;
+    out[1] = chunk.offset + chunk.bytes >= chunk.total ? LOG_CHUNK_END : 0U;
+    write_le32(out + 2, chunk.generation);
+    write_le32(out + 6, chunk.offset);
+    write_le32(out + 10, chunk.total);
+    return LOG_CHUNK_HEADER_BYTES + chunk.bytes;
 }
 
 void dispatch(std::uint8_t type, std::uint32_t txid, const std::uint8_t* args, std::size_t args_bytes) {
@@ -1277,6 +1267,14 @@ bool session_layout_valid(std::uint8_t type, const std::uint8_t* body, std::size
             return args_bytes == 1U + 4U;
         case ACTION_REVOKE_SESSION:
             return args_bytes == 1U + SESSION_ID_BYTES;
+        case ACTION_LOG_DELIVERED:
+            return args_bytes == 1U + 1U + 4U;
+        case ACTION_RECORD_NEXT_BOOT:
+            return args_bytes == 1U + 1U;
+        case ACTION_CLEAR_LOGS:
+            return args_bytes == 1U + 4U;
+        case ACTION_TEST_FAULT:
+            return args_bytes == 1U + 1U;
         default:
             return true; // answered UNSUPPORTED
         }

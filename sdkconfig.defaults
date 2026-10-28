@@ -26,7 +26,11 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144
 # flash write (NVS) cannot delay a received control frame.
 CONFIG_UART_ISR_IN_IRAM=y
 
-# Console on UART0 and USB Serial/JTAG.
+# Console on UART0 and USB Serial/JTAG. USB Serial/JTAG as the only console
+# made the host's writes time out (idf.py monitor showed nothing, esptool could
+# not connect), so it stays the secondary, output-only console. The panic dump
+# goes to UART0 only; the fault history and the previous boot log carry what
+# it would show.
 CONFIG_ESP_CONSOLE_UART_DEFAULT=y
 CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y
 
@@ -63,8 +67,32 @@ CONFIG_LWIP_MAX_SOCKETS=16
 
 # PSRAM holds the boot log in noinit memory, which survives a software reset
 # (hdl repo docs/DIAGNOSTIC_LOGS.md). Only explicit allocations go there, so
-# malloc, lwIP and Wi-Fi stay in internal RAM as before.
+# malloc, lwIP and Wi-Fi stay in internal RAM as before. 40 MHz needs no
+# timing tuning: above it, every start-up writes a tuning pattern at PSRAM
+# offset 1 MB, inside the boot log slots.
 CONFIG_SPIRAM=y
-CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_SPEED_40M=y
 CONFIG_SPIRAM_USE_CAPS_ALLOC=y
 CONFIG_SPIRAM_ALLOW_NOINIT_SEG_EXTERNAL_MEMORY=y
+
+# Memory protection off. ESP-IDF 6.0 enables it by default on the ESP32-C5
+# (CONFIG_ESP_SYSTEM_MEMPROT, PMP mode): the CPU's PMP splits RAM into a code
+# part (read and execute) and a data part (read and write), and makes a load
+# from address 0 fault. With it on, every panic froze the C5 for good, found on
+# the bench on 2026-10-29 (hdl repo docs/DIAGNOSTIC_LOGS.md, "Fault history"):
+#   - The panic entered IDF's exception vector (_panic_handler), and its first
+#     store, saving ra on the faulting task's stack, faulted again although
+#     the stack had 3.8 KB free (GDB: mcause 0x88000013, interrupt 19 taken
+#     inside the vector). A fault inside the vector is a CPU lockup.
+#   - The lockup reset restarts only the CPU. The ROM then spun forever polling
+#     PCR (0x60096000) for a peripheral that was never reset, so no watchdog
+#     fired, USB did not drop, and only a power cycle or EN recovered it, which
+#     also erases the panic note and the PSRAM boot log.
+#   - The same firmware with only this option off reboots after a panic and
+#     records it (FAULT record, previous boot log).
+# The cost: writes into code and execution of data no longer trap, and a load
+# through a null pointer returns whatever address 0 holds instead of
+# panicking. Recovering from a crash in the field matters more. Turn it back on
+# once an ESP-IDF release fixes the panic path, and check with fv2ctl action
+# test-panic that the C5 still reboots and records FAULT 8.
+CONFIG_ESP_SYSTEM_MEMPROT=n
