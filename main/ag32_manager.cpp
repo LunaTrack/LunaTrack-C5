@@ -650,18 +650,18 @@ void Ag32Manager::execute(const Command& command) {
         if (state != CAPTURE_STOPPED) this->capture_command(c5::CONTROL_STOP_CAPTURE, current, reason, detail);
 
         ESP_LOGI(TAG, "AG32 reboot requested by the PC");
-        const bool up = this->bring_up(true);
 
-        if (this->server != nullptr) {
-            this->server->complete(token,
-                                   up ? c5::CommandResult {}
-                                      : c5::CommandResult::nack(c5::REASON_TIMEOUT, 0xFFU, "AG32 did not answer HELLO"));
-        }
+        // The ACK goes out now: the bring-up (about 2.5 s for the cameras
+        // alone, more with a retry) outlasts the PC's 3.1 s of retransmissions.
+        // The outcome follows as AG32_REBOOTED. The bring-up also ends an
+        // encrypted connection before it resets the AG32 (the new boot repeats
+        // its epochs under the same data key); the post queue delivers this
+        // ACK before that END.
+        if (this->server != nullptr) this->server->complete(token, c5::CommandResult {});
 
-        // An encrypted connection ended when the bring-up began, so the ACK
-        // above reaches only a plaintext one; the event goes to whoever is
-        // connected now.
-        if (up) this->announce_reboot();
+        // The event goes to whoever is connected now. An AG32 that does not
+        // come back is retried and recorded as a fault like at boot.
+        if (this->bring_up(true)) this->announce_reboot();
         return;
     }
 
