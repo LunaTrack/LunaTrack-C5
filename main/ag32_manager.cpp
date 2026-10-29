@@ -34,6 +34,8 @@ constexpr std::uint32_t COMMAND_TIMEOUT_MS = 1000U;
 // EVENT BOOTED, about 2 s later; HELLO goes out anyway after 5 s.
 constexpr std::uint32_t BOOTED_TIMEOUT_MS = 5000U;
 constexpr std::uint32_t BRING_UP_ATTEMPTS = 3U;
+// Attempts while some cameras are up and others not: the first and one retry.
+constexpr std::uint32_t PARTIAL_CAMERA_ATTEMPTS = 2U;
 constexpr std::int64_t  BRING_UP_RETRY_US = 10 * 1000 * 1000;
 
 // While an external probe is active the bring-up waits; checked every second,
@@ -729,9 +731,12 @@ bool Ag32Manager::contact(bool reset, HelloInfo& hello, std::size_t& healthy_cam
         }
 
         // A bad camera is worth another AG32 reset, since it may come up the
-        // next time and capture then has all three. It is no reason to give
-        // up: the AG32 leaves a camera that stays bad out of capture.
+        // next time and capture then has all three. With some cameras up, one
+        // retry is enough: a camera that stays bad is left out of capture by
+        // the AG32, and each reset costs about 2.5 s of every bring-up. With
+        // none up, every attempt is used before the camera fault.
         if (healthy_cameras == CAMERA_COUNT || attempt == BRING_UP_ATTEMPTS) break;
+        if (healthy_cameras != 0U && attempt >= PARTIAL_CAMERA_ATTEMPTS) break;
     }
 
     return answered;
@@ -813,7 +818,7 @@ bool Ag32Manager::bring_up(bool reset) {
     this->capture_wanted = false;
     this->missed_polls = 0U;
 
-    HelloInfo hello;
+    HelloInfo   hello;
     std::size_t healthy_cameras = 0U;
     bool        answered = this->contact(reset, hello, healthy_cameras);
 

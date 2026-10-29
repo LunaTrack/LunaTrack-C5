@@ -34,7 +34,8 @@ there.
    capture profile.
 4. **Cameras.** A camera is ready when it reports present and configured in
    `HELLO`, without a fault. A camera that is not ready is retried by resetting
-   the AG32 up to 3 times, since it may come up the next time. A camera that
+   the AG32, since it may come up the next time: once while other cameras are
+   ready (each reset costs about 2.5 s), up to 3 times when none is. A camera that
    stays bad is no fault: the AG32 leaves it out of capture and reports it
    (`CAMERA_FAULT`, the `STATUS` camera bytes), and the C5 only logs a warning.
    Only when no camera is ready does the C5 record the camera fault, because
