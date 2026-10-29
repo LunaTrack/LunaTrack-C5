@@ -57,6 +57,12 @@ bool clear();
 bool mark_delivered(std::uint8_t area, std::uint32_t generation);
 bool delivered(std::uint8_t area, std::uint32_t generation);
 
+// The generation of an area the C5 pushes on connection (docs/DIAGNOSTIC_LOGS.md,
+// "On connection"), or 0 when that area has nothing to push: it is empty or
+// already delivered, the recording is still being written, or the previous
+// boot ended normally.
+std::uint32_t push_generation(std::uint8_t area);
+
 struct Chunk {
     std::uint32_t generation = 0U;
     std::uint32_t offset = 0U; // of the first data byte

@@ -484,6 +484,12 @@ void AppBackend::diag_action(const std::uint8_t* args, std::size_t args_bytes, c
     if (!done) result = c5::CommandResult::nack(c5::REASON_INVALID_STATE, 0xFFU, "this boot is being recorded");
 }
 
+std::uint32_t AppBackend::congestion_events() {
+    const c5::ForwardCounters forward = this->forwarder->counters();
+
+    return forward.retries + forward.dropped + this->receiver->ready_low_events();
+}
+
 std::size_t AppBackend::update_status(std::uint8_t* out, std::size_t capacity) {
     if (capacity < UPDATE_STATUS_RESULT_MAX_BYTES) return 0U;
     return this->encode_update_status(out);

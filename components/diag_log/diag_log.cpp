@@ -713,6 +713,33 @@ bool delivered(std::uint8_t area, std::uint32_t generation) {
     return result;
 }
 
+std::uint32_t push_generation(std::uint8_t area) {
+    if (lock == nullptr || area >= DELIVERED_AREAS) return 0U;
+
+    xSemaphoreTake(lock, portMAX_DELAY);
+    std::uint32_t generation = generation_of(area);
+
+    switch (area) {
+    case AREA_FAULTS:
+        if (history_bytes == 0U) generation = 0U;
+        break;
+    case AREA_RECORDING:
+        // A recording still being written is not pushed; it is read live.
+        if (recording) generation = 0U;
+        break;
+    case AREA_PREVIOUS_BOOT:
+        // Only a boot that died: its log shows what led to the crash.
+        if (fault_of(boot_reset_reason, last_panic_valid) == 0U) generation = 0U;
+        break;
+    default:
+        break;
+    }
+    if (generation != 0U && delivered_marks[area] == generation) generation = 0U;
+    xSemaphoreGive(lock);
+
+    return generation;
+}
+
 bool read_area(std::uint8_t  area,
                std::uint32_t generation,
                std::uint32_t offset,

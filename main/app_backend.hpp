@@ -96,17 +96,18 @@ public:
     void        update_begin(const std::uint8_t* body, std::size_t body_bytes, c5::CommandResult& result) override;
     std::size_t update_status(std::uint8_t* out, std::size_t capacity) override;
     void        diag_action(const std::uint8_t* args, std::size_t args_bytes, c5::CommandResult& result) override;
-    void        capture_state(std::uint8_t& state, std::uint16_t& epoch) override;
-    std::uint8_t data_encryption() override;
-    bool         discovery_enabled() override;
-    std::uint8_t log_forward() override;
-    const char*  device_name() override;
-    void         connection_started(bool encrypted) override;
-    void         connection_ended() override;
-    bool         supports_setup() override;
-    void         enter_setup() override;
-    void         factory_reset() override;
-    void         reboot() override;
+    std::uint32_t congestion_events() override;
+    void          capture_state(std::uint8_t& state, std::uint16_t& epoch) override;
+    std::uint8_t  data_encryption() override;
+    bool          discovery_enabled() override;
+    std::uint8_t  log_forward() override;
+    const char*   device_name() override;
+    void          connection_started(bool encrypted) override;
+    void          connection_ended() override;
+    bool          supports_setup() override;
+    void          enter_setup() override;
+    void          factory_reset() override;
+    void          reboot() override;
 
 private:
     // One configure entry as parsed from the body.

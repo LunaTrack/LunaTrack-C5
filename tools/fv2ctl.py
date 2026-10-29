@@ -80,6 +80,8 @@ LOG_PART_INDEX = 0x7F
 # Stored logs (hdl repo docs/DIAGNOSTIC_LOGS.md): areas, the log chunk of
 # LOG_READ and LOG_DATA, and the record kinds of the stream.
 LOG_AREAS = {"faults": 0, "recording": 1, "previous": 2, "current": 3}
+LOG_AREA_NAMES = {number: name for name, number in LOG_AREAS.items()}
+A_LOG_DELIVERED = 7
 LOG_CHUNK_END = 0x01
 LOG_CHUNK_HEADER = struct.Struct("<BBIII")  # area, flags, generation, offset, total
 RECORD_LINE = 1
@@ -451,6 +453,75 @@ def print_full_boot_log(conn, area_name="current"):
     conn.on_notify = show
 
 
+class PushCollector:
+    """Collects the stored logs the C5 pushes with LOG_DATA after a handshake (hdl repo
+    docs/DIAGNOSTIC_LOGS.md, "On connection"), by area and generation."""
+
+    def __init__(self):
+        self.areas = {}  # (area, generation) -> {"chunks": {offset: bytes}, "total": int}
+        self.finished = []  # areas whose last chunk arrived, in order
+
+    def add(self, body):
+        """Takes one LOG_DATA body; returns a progress line for the first chunk of an area, else None."""
+        area, flags, generation, offset, total = LOG_CHUNK_HEADER.unpack_from(body, 4)
+        key = (area, generation)
+        first = key not in self.areas
+        entry = self.areas.setdefault(key, {"chunks": {}, "total": total})
+        entry["chunks"][offset] = body[4 + LOG_CHUNK_HEADER.size:]
+        entry["total"] = total
+        if flags & LOG_CHUNK_END and key not in self.finished:
+            self.finished.append(key)
+        if first:
+            return f"LOG_DATA  receiving {LOG_AREA_NAMES.get(area, area)} log, generation {generation}, {total} bytes"
+        return None
+
+
+def complete_pushed_area(conn, key, save_dir):
+    """Joins a pushed area, fetches lost chunks with LOG_READ, prints it and, when it is saved,
+    confirms it with LOG_DELIVERED so the C5 stops pushing it."""
+    area, generation = key
+    entry = conn.pushed.areas.pop(key)
+    chunks, total = entry["chunks"], entry["total"]
+    name = LOG_AREA_NAMES.get(area, str(area))
+    stream, offset, fetched = bytearray(), 0, 0
+    try:
+        while offset < total:
+            data = chunks.get(offset)
+            if data is None:
+                result = conn.result(T_LOG_READ, struct.pack("<BII", area, generation, offset))
+                start = LOG_CHUNK_HEADER.unpack_from(result, 0)[3]
+                data = result[LOG_CHUNK_HEADER.size:]
+                fetched += 1
+                if start != offset or not data:
+                    break  # the C5 no longer holds these bytes
+            stream += data
+            offset += len(data)
+    except (NackError, RequestTimeout) as error:
+        print(f"LOG_DATA  {name} log, generation {generation}: incomplete ({error})", flush=True)
+        return
+
+    complete = offset >= total
+    print(f"--- pushed {name} log, generation {generation}, {len(stream)} of {total} bytes"
+          f"{f', {fetched} lost chunks read again' if fetched else ''} ---")
+    lines = [format_log_record(kind, body) for kind, body in parse_log_records(bytes(stream))]
+    for line in lines:
+        print(line)
+
+    if not save_dir:
+        print("--- not confirmed: with --save DIR it is kept and the C5 stops pushing it ---", flush=True)
+        return
+    if not complete:
+        print("--- not confirmed: incomplete ---", flush=True)
+        return
+    folder = Path(save_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    stem = folder / f"{conn.device_hex or 'c5'}-{name}-{generation}"
+    stem.with_suffix(".bin").write_bytes(bytes(stream))
+    stem.with_suffix(".txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    conn.result(T_DEVICE_ACTION, struct.pack("<BBI", A_LOG_DELIVERED, area, generation))
+    print(f"--- saved as {stem}.bin and .txt, confirmed with LOG_DELIVERED ---", flush=True)
+
+
 class LogJoiner:
     """Joins the parts of a long LOG line (protocol/v2/CONTROL_UDP.md); a gap shows the line as incomplete."""
 
@@ -627,6 +698,7 @@ class Connection:
         self.last_pong = None  # (rtt_s, capture_state, epoch)
         self.last_notify_txid = 0
         self.log_joiner = LogJoiner()
+        self.pushed = PushCollector()
         self.device_hex = ""
         self.on_notify = lambda text: print(text, flush=True)
 
@@ -660,7 +732,7 @@ class Connection:
         if (packet is None or src != self.addr or packet.trailer is None or len(packet.body) < 4
                 or packet.body[:4] != self.conn_id_bytes or not verify_packet(packet, self.conn_key)):
             return  # silently dropped, as the spec requires
-        if packet.type in (T_LOG, T_EVENT) and not packet.flags & FLAG_RESPONSE:
+        if packet.type in (T_LOG, T_EVENT, T_LOG_DATA) and not packet.flags & FLAG_RESPONSE:
             # Only increasing txids: a replayed or reordered copy is dropped.
             if packet.txid > self.last_notify_txid:
                 self.last_notify_txid = packet.txid
@@ -668,6 +740,10 @@ class Connection:
                     if packet.type == T_LOG:
                         for line in self.log_joiner.add(packet.body):
                             self.on_notify(line)
+                    elif packet.type == T_LOG_DATA:
+                        progress = self.pushed.add(packet.body)
+                        if progress:
+                            self.on_notify(progress)
                     else:
                         self.on_notify(format_event(packet.body))
                 except (struct.error, Fv2Error):
@@ -1120,11 +1196,18 @@ def cmd_logs(args):
                 conn.send_ping()
                 next_ping = now + PING_INTERVAL_S
             conn.poll(min(next_ping, end) - time.monotonic())
+            # Outside poll(): completing an area may send LOG_READ requests.
+            while conn.pushed.finished:
+                complete_pushed_area(conn, conn.pushed.finished.pop(0), args.save)
             if conn.last_pong and conn.last_pong[1:] != last_state:
                 last_state = conn.last_pong[1:]
                 print(f"PONG  capture {CAPTURE_STATES.get(last_state[0], last_state[0])}, epoch 0x{last_state[1]:04X}")
     except KeyboardInterrupt:
         pass
+
+    # An area whose last chunk was lost never finished; LOG_READ fills it in.
+    for key in list(conn.pushed.areas):
+        complete_pushed_area(conn, key, args.save)
 
 
 class StreamState:
@@ -1415,6 +1498,11 @@ def run_selftest(vectors_arg):
     test.check("a log chunk's records decode",
                len(stored) == 1 and "C5" in stored[0] and "WARN" in stored[0] and stored[0].endswith("wifi: beacon timeout"),
                str(stored))
+    collector = PushCollector()
+    progress = collector.add(parsed["log_data_1"].body)
+    test.check("a pushed LOG_DATA chunk is collected by area and generation",
+               collector.finished == [(1, 12)] and progress is not None and "recording" in progress
+               and collector.areas[(1, 12)]["chunks"][0] == chunk[LOG_CHUNK_HEADER.size:], str(collector.areas))
     lost = LogJoiner()
     lost_lines = lost.add(parsed["log_part_0"].body) + lost.add(parsed["log_1"].body)
     test.check("a lost last part shows the line as incomplete",
@@ -1512,6 +1600,8 @@ def build_parser():
     p.add_argument("--full", action="store_true", help="print this boot from its first line first (LOG_READ)")
     p.add_argument("--area", choices=("current", "previous", "recording", "faults"), default="current",
                    help="the stored log to print first (implies --full)")
+    p.add_argument("--save", metavar="DIR",
+                   help="keep the logs the C5 pushes on connection in DIR and confirm them (LOG_DELIVERED)")
     p = command("stream", cmd_stream, "receive camera data records")
     p.add_argument("--seconds", type=float, default=0.0, help="0 = until Ctrl-C")
     p.add_argument("--no-start", action="store_true", help="do not send START_CAPTURE / STOP_CAPTURE")

@@ -46,6 +46,7 @@ constexpr std::uint8_t TYPE_NACK = 0x81U;
 constexpr std::uint8_t TYPE_EPOCH_STARTED = 0x82U;
 constexpr std::uint8_t TYPE_LOG = 0x83U;
 constexpr std::uint8_t TYPE_EVENT = 0x84U;
+constexpr std::uint8_t TYPE_LOG_DATA = 0x85U;
 
 // Request types below this value that the server does not know still carry a
 // conn_id and a trailer, so a newer PC learns UNSUPPORTED instead of timing out.
@@ -115,7 +116,16 @@ constexpr std::size_t  LOG_READ_BYTES = 9U;
 constexpr std::size_t  LOG_CHUNK_HEADER_BYTES = 14U;
 constexpr std::size_t  LOG_CHUNK_DATA_BYTES = MAX_RESULT_BYTES - LOG_CHUNK_HEADER_BYTES;
 constexpr std::uint8_t LOG_CHUNK_END = 0x01U;
-constexpr std::size_t  POST_QUEUE_LENGTH = 8U;
+
+// The stored-log push on connection (docs/DIAGNOSTIC_LOGS.md in the hdl repo):
+// the areas in push order, and the pacing that keeps it out of the camera
+// stream's way. One LOG_DATA of 237 data bytes every 20 ms is about 12 KB/s.
+constexpr std::uint8_t  PUSH_ORDER[] = { diag_log::AREA_FAULTS, diag_log::AREA_PREVIOUS_BOOT, diag_log::AREA_RECORDING };
+constexpr std::size_t   PUSH_AREAS = sizeof(PUSH_ORDER);
+constexpr std::uint32_t PUSH_START_MS = 2000U;
+constexpr std::uint32_t PUSH_PERIOD_MS = 20U;
+constexpr std::uint32_t PUSH_BACKOFF_MS = 200U;
+constexpr std::size_t   POST_QUEUE_LENGTH = 8U;
 
 constexpr std::uint32_t IDLE_UNKNOWN = 0xFFFFFFFFU;
 
@@ -184,6 +194,16 @@ struct Connection {
     log_ring::Cursor log_cursor {};
     std::uint32_t    log_skipped = 0U; // overwritten records not yet reported
     Pending          pending {};
+
+    // The stored-log push: the step in PUSH_ORDER, the area generation and
+    // offset being sent (generation 0: the step has not started), when the
+    // next LOG_DATA may go, and the backend's congestion count last seen.
+    std::uint32_t started_ms = 0U;
+    std::size_t   push_step = 0U;
+    std::uint32_t push_generation = 0U;
+    std::uint32_t push_offset = 0U;
+    std::uint32_t push_next_ms = 0U;
+    std::uint32_t congestion = 0U;
 };
 
 // What the other tasks hand to the server task.
@@ -745,6 +765,8 @@ void accept_handshake(const Datagram& request, IssuedNonce& nonce, int session_i
     connection.last_verified_ms = now_ms();
     connection.notify_txid = 1U;
     connection.log_cursor = log_ring::head();
+    connection.started_ms = connection.last_verified_ms;
+    connection.congestion = server.backend->congestion_events();
     connection.active = true;
     clear_responses();
 
@@ -1469,6 +1491,64 @@ void forward_logs() {
     }
 }
 
+// Sends the next LOG_DATA chunk of the stored logs this PC has not confirmed,
+// at most one per PUSH_PERIOD_MS, and none for PUSH_BACKOFF_MS after any sign
+// of back-pressure on the camera stream. Lost chunks the PC fills in with
+// LOG_READ, which is not paced.
+void push_logs(std::uint32_t now) {
+    Connection& connection = server.connection;
+
+    if (connection.push_step >= PUSH_AREAS || now - connection.started_ms < PUSH_START_MS) return;
+
+    const std::uint32_t congestion = server.backend->congestion_events();
+
+    if (congestion != connection.congestion) {
+        connection.congestion = congestion;
+        connection.push_next_ms = now + PUSH_BACKOFF_MS;
+        return;
+    }
+    if ((std::int32_t) (now - connection.push_next_ms) < 0) return;
+
+    const std::uint8_t area = PUSH_ORDER[connection.push_step];
+
+    if (connection.push_generation == 0U) {
+        connection.push_generation = diag_log::push_generation(area);
+        connection.push_offset = 0U;
+        if (connection.push_generation == 0U) {
+            connection.push_step++;
+            return;
+        }
+    }
+
+    // conn_id, then the log chunk.
+    std::uint8_t      body[CONN_ID_BYTES + MAX_RESULT_BYTES];
+    const std::size_t length = log_chunk(area, connection.push_generation, connection.push_offset, body + CONN_ID_BYTES);
+
+    // The area changed under the push (a new fault, CLEAR_LOGS): move on;
+    // the next connection pushes the new generation.
+    if (length == 0U) {
+        connection.push_generation = 0U;
+        connection.push_step++;
+        return;
+    }
+
+    const std::uint8_t* const chunk = body + CONN_ID_BYTES;
+    const std::uint32_t       offset = read_le32(chunk + 6);
+    const std::uint32_t       total = read_le32(chunk + 10);
+    const std::size_t         data_bytes = length - LOG_CHUNK_HEADER_BYTES;
+
+    write_le32(body, connection.conn_id);
+    notify(TYPE_LOG_DATA, body, CONN_ID_BYTES + length);
+    connection.push_offset = offset + (std::uint32_t) data_bytes;
+    connection.push_next_ms = now + PUSH_PERIOD_MS;
+
+    // An empty chunk before the end is a recording cut by a bad chunk.
+    if (connection.push_offset >= total || data_bytes == 0U) {
+        connection.push_generation = 0U;
+        connection.push_step++;
+    }
+}
+
 void service(std::uint32_t now) {
     Connection& connection = server.connection;
 
@@ -1484,6 +1564,7 @@ void service(std::uint32_t now) {
     }
 
     if (connection.active) forward_logs();
+    if (connection.active) push_logs(now);
 
     if (!connection.active && server.backend->discovery_enabled()
         && (server.discovery_due || now - server.last_discovery_ms >= DISCOVERY_PERIOD_MS)) {

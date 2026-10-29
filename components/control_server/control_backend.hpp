@@ -142,6 +142,11 @@ public:
     // handled at once. A TEST_FAULT crash comes after the ACK went out.
     virtual void diag_action(const std::uint8_t* args, std::size_t args_bytes, CommandResult& result) = 0;
 
+    // A count that grows with every sign of back-pressure on the camera
+    // stream (send retries, dropped records, READY-low events). The
+    // stored-log push pauses whenever it changes.
+    virtual std::uint32_t congestion_events() = 0;
+
     // DEVICE_ACTION REBOOT, called after the ACK went out. The backend restarts
     // shortly after, once it has recorded what a waiting update needs.
     virtual void reboot() = 0;
