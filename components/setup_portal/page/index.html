@@ -89,6 +89,9 @@ fieldset:disabled{opacity:.55}
 <h2>Logs</h2>
 <div class="row t0" style="margin-bottom:8px"><button id="lpause" type="button">Pause</button></div>
 <div id="logs" role="log" aria-live="off"></div>
+<div class="row"><button id="ldl" type="button">Download logs</button><button id="lrec" type="button">Record next boot</button><button id="lclr" type="button" class="d">Clear logs</button></div>
+<div id="lstate" class="small" role="status"></div>
+<div id="lerr" class="err"></div>
 </section>
 
 <section>
@@ -195,7 +198,7 @@ function tick(){
 }
 function pollStatus(){
   if(stopped)return;
-  api('GET','/api/status').then(function(s){good();renderStatus(s)},fail)
+  api('GET','/api/status').then(function(s){good();renderStatus(s);renderLogs(s.logs)},fail)
     .then(function(){setTimeout(pollStatus,5000)});
 }
 
@@ -332,6 +335,33 @@ function pollLogs(){
     if(atEnd)box.scrollTop=box.scrollHeight;
   },fail).then(function(){setTimeout(pollLogs,more?200:2000)});
 }
+
+// Stored logs: the export, the one-shot flash recording of the next boot, and
+// clearing (docs/DIAGNOSTIC_LOGS.md in the hdl repo). flags as in DEVICE_INFO.
+var logFlags=0;
+function renderLogs(l){
+  if(!l)return;
+  var f=l.flags,t=[];
+  logFlags=f;
+  if(f&2)t.push('This boot is being recorded to flash.');
+  else if(f&16)t.push('Erasing the recording area…');
+  if(f&1)t.push('The next boot will be recorded to flash.');
+  if(f&4)t.push('A recording of an earlier boot is stored'+(f&8?' (the area is full).':'.'));
+  $('lstate').textContent='Boot #'+l.boot+'. '+(t.join(' ')||'No recording stored.');
+  $('lrec').textContent=f&1?'Cancel recording':'Record next boot';
+  $('lrec').disabled=!!(f&2);$('lclr').disabled=!!(f&2);
+}
+function refreshLogs(){api('GET','/api/status').then(function(s){good();renderLogs(s.logs)},fail)}
+$('ldl').onclick=function(){location.href='/logs.txt'};
+$('lrec').onclick=function(){
+  var arm=logFlags&1?0:1;
+  if(arm&&!confirm('Record the next boot to flash?\n\nThe whole log of the next boot is kept even through a power cut. It replaces any stored recording. Restart afterwards to start it.'))return;
+  guard('lerr',api('POST','/api/logs/record',{arm:String(arm)})).then(refreshLogs,function(){});
+};
+$('lclr').onclick=function(){
+  if(!confirm('Clear the stored logs?\n\nErases the fault history, the recording and the previous boot log.'))return;
+  guard('lerr',api('POST','/api/logs/clear',{confirm:'clear'})).then(refreshLogs,function(){});
+};
 
 // ---- Firmware ----
 $('fup').onclick=function(){

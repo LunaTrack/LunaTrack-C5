@@ -15,10 +15,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <utility>
 
 #include "captive_dns.hpp"
 #include "config_store.hpp"
 #include "device_key.hpp"
+#include "diag_log.hpp"
 #include "log_ring.hpp"
 #include "ota_update.hpp"
 #include "wifi_link.hpp"
@@ -45,6 +47,13 @@ constexpr std::size_t ENCODED_FIELD_BYTES = 3U * 64U + 1U;
 
 constexpr std::size_t SCAN_MAX = 24U;
 constexpr std::size_t LOG_LINES_MAX = 32U;
+
+// /logs.txt: the HTTP chunk, the longest rendered line (a 512-byte text and
+// its prefix), and the record stream buffer, which holds a cut record (at
+// most 524 bytes) plus one read.
+constexpr std::size_t TEXT_CHUNK_BYTES = 1400U;
+constexpr std::size_t TEXT_LINE_MAX_BYTES = 560U;
+constexpr std::size_t LOG_STREAM_BUFFER_BYTES = 2048U;
 
 // 3 sockets are the server's own and one is the DNS socket. A phone opens
 // several connections at once right after joining (probes, the page and
@@ -513,7 +522,11 @@ esp_err_t handle_status(httpd_req_t* request) {
     json.append_uint(device.wifi_band);
     json.append_raw("},\"stations\":");
     json.append_uint(portal.wifi->access_point_stations());
-    json.append_raw("}");
+    json.append_raw(",\"logs\":{\"boot\":");
+    json.append_uint(diag_log::boot_number());
+    json.append_raw(",\"flags\":");
+    json.append_uint(diag_log::flags());
+    json.append_raw("}}");
 
     return send_json(request, nullptr, json);
 }
@@ -900,6 +913,218 @@ esp_err_t handle_firmware_post(httpd_req_t* request) {
     return send_json(request, nullptr, json);
 }
 
+// ---- Stored logs (docs/DIAGNOSTIC_LOGS.md in the hdl repo, "Export") ----
+
+std::uint32_t read_le32(const std::uint8_t* bytes) {
+    return (std::uint32_t) bytes[0] | ((std::uint32_t) bytes[1] << 8) | ((std::uint32_t) bytes[2] << 16)
+           | ((std::uint32_t) bytes[3] << 24);
+}
+
+// Renders one record as a text line, newline included; returns its length.
+std::size_t render_record(const std::uint8_t* record, std::size_t length, std::uint32_t boot, char* out, std::size_t capacity) {
+    static constexpr char LEVELS[] = "EWID";
+
+    const std::uint8_t kind = record[2];
+    int                written = 0;
+
+    auto text_at = [&](std::size_t offset, std::size_t& next) -> std::pair<const char*, int> {
+        const std::size_t bytes = offset < length ? record[offset] : 0U;
+
+        next = offset + 1U + bytes;
+        return { (const char*) record + offset + 1U, (int) (next <= length ? bytes : 0U) };
+    };
+
+    if (kind == log_ring::KIND_LINE && length >= log_ring::LINE_HEADER_BYTES) {
+        const std::uint32_t uptime_ms = read_le32(record + 4);
+
+        written = std::snprintf(out,
+                                capacity,
+                                "[#%u +%u.%03u] %-4s %c %.*s\n",
+                                (unsigned) boot,
+                                (unsigned) (uptime_ms / 1000U),
+                                (unsigned) (uptime_ms % 1000U),
+                                record[8] == log_ring::SOURCE_AG32 ? "AG32" : "C5",
+                                LEVELS[record[9] & 3U],
+                                (int) (length - log_ring::LINE_HEADER_BYTES),
+                                (const char*) record + log_ring::LINE_HEADER_BYTES);
+    } else if (kind == log_ring::KIND_BOOT && length >= 13U) {
+        std::size_t next = 0U;
+        const auto  c5 = text_at(12U, next);
+
+        written = std::snprintf(out,
+                                capacity,
+                                "== BOOT #%u, reset reason %u%s, C5 %.*s\n",
+                                (unsigned) read_le32(record + 4),
+                                (unsigned) record[8],
+                                (record[9] & 0x01U) != 0U ? ", recorded to flash" : "",
+                                c5.second,
+                                c5.first);
+    } else if (kind == log_ring::KIND_FAULT && length >= 29U) {
+        std::size_t         next = 0U;
+        const auto          c5 = text_at(28U, next);
+        const std::uint32_t uptime_ms = read_le32(record + 8);
+
+        written = std::snprintf(out,
+                                capacity,
+                                "== FAULT %u in boot #%u at %u.%03u s, pc 0x%08x mcause 0x%08x mtval 0x%08x, C5 %.*s\n",
+                                (unsigned) record[12],
+                                (unsigned) read_le32(record + 4),
+                                (unsigned) (uptime_ms / 1000U),
+                                (unsigned) (uptime_ms % 1000U),
+                                (unsigned) read_le32(record + 16),
+                                (unsigned) read_le32(record + 20),
+                                (unsigned) read_le32(record + 24),
+                                c5.second,
+                                c5.first);
+    } else if (kind == log_ring::KIND_GAP && length >= 12U) {
+        written = std::snprintf(out, capacity, "== GAP: %u bytes lost here\n", (unsigned) read_le32(record + 8));
+    } else {
+        written = std::snprintf(out, capacity, "== record of kind %u, %u bytes\n", (unsigned) kind, (unsigned) length);
+    }
+
+    if (written < 0) return 0U;
+    return (std::size_t) written < capacity ? (std::size_t) written : capacity - 1U;
+}
+
+// Collects text and sends it in HTTP chunks of up to TEXT_CHUNK_BYTES.
+struct TextSender {
+    httpd_req_t* request;
+    char         buffer[TEXT_CHUNK_BYTES];
+    std::size_t  length = 0U;
+    bool         ok = true;
+
+    void flush() {
+        if (ok && length != 0U) ok = httpd_resp_send_chunk(request, buffer, (ssize_t) length) == ESP_OK;
+        length = 0U;
+    }
+
+    // Room for one more line, sending what is collected when it would not fit.
+    char* reserve(std::size_t bytes) {
+        if (sizeof buffer - length < bytes) flush();
+        return buffer + length;
+    }
+};
+
+// One area as text: a heading, then every record, oldest first.
+void send_area(TextSender& sender, std::uint8_t area, const char* name) {
+    static std::uint8_t stream[LOG_STREAM_BUFFER_BYTES];
+
+    std::uint32_t generation = 0U;
+    std::uint32_t offset = 0U;
+    std::size_t   held = 0U;
+    bool          first = true;
+    char*         line = nullptr;
+
+    while (sender.ok) {
+        diag_log::Chunk chunk;
+
+        if (!diag_log::read_area(area, generation, offset, stream + held, sizeof stream - held, chunk)) {
+            line = sender.reserve(64U);
+            sender.length += (std::size_t) std::snprintf(line, 64U, "== %s changed while it was read\n", name);
+            return;
+        }
+        if (first) {
+            first = false;
+            generation = chunk.generation;
+            line = sender.reserve(96U);
+            sender.length += (std::size_t) std::snprintf(line,
+                                                         96U,
+                                                         "\n=== %s, generation %u, %u bytes ===\n",
+                                                         name,
+                                                         (unsigned) generation,
+                                                         (unsigned) chunk.total);
+        }
+
+        // The ring overwrote bytes before this chunk: what is held is cut.
+        if (chunk.offset != offset) {
+            line = sender.reserve(64U);
+            sender.length += (std::size_t) std::snprintf(line, 64U, "== the ring overwrote lines here\n");
+            if (held != 0U) {
+                std::memmove(stream, stream + held, chunk.bytes);
+                held = 0U;
+            }
+        }
+        if (chunk.bytes == 0U) break;
+
+        offset = chunk.offset + (std::uint32_t) chunk.bytes;
+        held += chunk.bytes;
+
+        // Whole records go out; a cut one waits for the next chunk.
+        std::size_t used = 0U;
+
+        while (used + log_ring::RECORD_HEADER_BYTES <= held) {
+            const std::uint16_t length = (std::uint16_t) (stream[used] | (stream[used + 1U] << 8));
+
+            if (length < log_ring::RECORD_HEADER_BYTES || used + length > held) break;
+            line = sender.reserve(TEXT_LINE_MAX_BYTES);
+            sender.length += render_record(stream + used, length, generation, line, TEXT_LINE_MAX_BYTES);
+            used += length;
+        }
+        std::memmove(stream, stream + used, held - used);
+        held -= used;
+
+        if (offset >= chunk.total) break;
+    }
+}
+
+esp_err_t handle_logs_text_get(httpd_req_t* request) {
+    char disposition[64];
+
+    std::snprintf(disposition,
+                  sizeof disposition,
+                  "attachment; filename=\"facial-v2-logs-%u.txt\"",
+                  (unsigned) diag_log::boot_number());
+    begin_response(request, nullptr, "text/plain; charset=utf-8");
+    httpd_resp_set_hdr(request, "Content-Disposition", disposition);
+
+    static TextSender sender { nullptr, {}, 0U, true };
+
+    sender = TextSender { request, {}, 0U, true };
+
+    char* const line = sender.reserve(160U);
+
+    sender.length += (std::size_t) std::snprintf(line,
+                                                 160U,
+                                                 "facial_v2 diagnostic logs, %s, boot #%u, uptime %u s\n",
+                                                 portal.ssid,
+                                                 (unsigned) diag_log::boot_number(),
+                                                 (unsigned) (esp_timer_get_time() / 1000000));
+
+    send_area(sender, diag_log::AREA_FAULTS, "fault history");
+    send_area(sender, diag_log::AREA_PREVIOUS_BOOT, "previous boot");
+    send_area(sender, diag_log::AREA_RECORDING, "recording");
+    send_area(sender, diag_log::AREA_CURRENT_BOOT, "this boot");
+    sender.flush();
+    if (sender.ok) httpd_resp_send_chunk(request, nullptr, 0);
+    return ESP_OK;
+}
+
+esp_err_t handle_logs_record_post(httpd_req_t* request) {
+    char body[BODY_MAX_BYTES + 1U];
+
+    if (!read_body(request, body)) return ESP_OK;
+
+    char        value[4];
+    std::size_t length = 0U;
+
+    if (get_field(body, "arm", value, sizeof value, length) != Field::OK
+        || (std::strcmp(value, "0") != 0 && std::strcmp(value, "1") != 0))
+        return send_bad_request(request, "arm is 0 or 1");
+
+    // Setup mode never captures, so the erase cannot stall a camera stream.
+    if (!diag_log::arm(value[0] == '1')) return send_bad_request(request, "this boot is being recorded");
+    return send_ok(request);
+}
+
+esp_err_t handle_logs_clear_post(httpd_req_t* request) {
+    char body[BODY_MAX_BYTES + 1U];
+
+    if (!read_body(request, body)) return ESP_OK;
+    if (!is_confirmed(body, "clear")) return send_bad_request(request, "confirmation required");
+    if (!diag_log::clear()) return send_bad_request(request, "this boot is being recorded");
+    return send_ok(request);
+}
+
 esp_err_t handle_restart_post(httpd_req_t* request) {
     send_ok(request);
     portal.backend->restart();
@@ -945,6 +1170,9 @@ const httpd_uri_t ROUTES[] = {
     { "/api/key", HTTP_GET, handle_key_get, nullptr },
     { "/api/key", HTTP_POST, handle_key_post, nullptr },
     { "/api/logs", HTTP_GET, handle_logs_get, nullptr },
+    { "/logs.txt", HTTP_GET, handle_logs_text_get, nullptr },
+    { "/api/logs/record", HTTP_POST, handle_logs_record_post, nullptr },
+    { "/api/logs/clear", HTTP_POST, handle_logs_clear_post, nullptr },
     { "/api/firmware", HTTP_POST, handle_firmware_post, nullptr },
     { "/api/restart", HTTP_POST, handle_restart_post, nullptr },
     { "/api/factory_reset", HTTP_POST, handle_factory_reset_post, nullptr },
@@ -987,7 +1215,7 @@ bool SetupPortal::start(ConfigStore& store, WifiLink& wifi, SetupBackend& backen
 
     config.server_port = 80U;
     config.stack_size = 8192U;
-    config.max_uri_handlers = 16U;
+    config.max_uri_handlers = 20U;
     config.max_open_sockets = HTTP_MAX_SOCKETS;
     config.lru_purge_enable = true;
 

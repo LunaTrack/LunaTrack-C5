@@ -1,6 +1,6 @@
 idf_component_register(SRCS "setup_portal.cpp" "captive_dns.cpp"
                     INCLUDE_DIRS "."
-                    PRIV_REQUIRES esp_http_server config_store wifi_link log_ring device_key lwip esp_timer esp_system
+                    PRIV_REQUIRES esp_http_server config_store diag_log wifi_link log_ring device_key lwip esp_timer esp_system
                                   esp_wifi freertos log espressif__mdns ota_update)
 
 # The page is gzip-compressed at build time and embedded as
