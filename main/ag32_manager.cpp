@@ -80,6 +80,8 @@ constexpr std::uint8_t CAMERA_PRESENT = 0x01U;
 constexpr std::uint8_t CAMERA_CONFIGURED = 0x02U;
 constexpr std::uint8_t CAMERA_FAULTED = 0x04U;
 
+constexpr std::size_t CAMERA_COUNT = 3U;
+
 constexpr std::uint8_t FAULT_AG32_UNREACHABLE = 3U;
 constexpr std::uint8_t FAULT_AG32_PROGRAMMING = 4U;
 constexpr std::uint8_t FAULT_CAMERA = 5U;
@@ -690,11 +692,11 @@ void Ag32Manager::execute(const Command& command) {
 }
 
 // HELLO with up to BRING_UP_ATTEMPTS resets; true once the AG32 answered.
-// cameras_ok tells whether all three cameras came up in the last answer.
-bool Ag32Manager::contact(bool reset, HelloInfo& hello, bool& cameras_ok) {
+// healthy_cameras counts the cameras that came up in the last answer.
+bool Ag32Manager::contact(bool reset, HelloInfo& hello, std::size_t& healthy_cameras) {
     bool answered = false;
 
-    cameras_ok = false;
+    healthy_cameras = 0U;
     for (std::size_t attempt = 1U; attempt <= BRING_UP_ATTEMPTS; attempt++) {
         if (reset || attempt > 1U) {
             // A BOOTED still queued from before the reset must not count.
@@ -713,10 +715,12 @@ bool Ag32Manager::contact(bool reset, HelloInfo& hello, bool& cameras_ok) {
             continue;
         }
 
-        cameras_ok = true;
-        for (std::size_t camera = 0U; camera < 3U; camera++) {
-            if (camera_healthy(hello.camera_status[camera])) continue;
-            cameras_ok = false;
+        healthy_cameras = 0U;
+        for (std::size_t camera = 0U; camera < CAMERA_COUNT; camera++) {
+            if (camera_healthy(hello.camera_status[camera])) {
+                healthy_cameras++;
+                continue;
+            }
             ESP_LOGW(TAG,
                      "camera %u not ready: status %02X, chip ID %02X",
                      (unsigned) camera,
@@ -724,9 +728,10 @@ bool Ag32Manager::contact(bool reset, HelloInfo& hello, bool& cameras_ok) {
                      (unsigned) hello.camera_chip_id[camera]);
         }
 
-        // The FPGA capture waits for all three cameras, so a bad one is worth
-        // another AG32 reset.
-        if (cameras_ok || attempt == BRING_UP_ATTEMPTS) break;
+        // A bad camera is worth another AG32 reset, since it may come up the
+        // next time and capture then has all three. It is no reason to give
+        // up: the AG32 leaves a camera that stays bad out of capture.
+        if (healthy_cameras == CAMERA_COUNT || attempt == BRING_UP_ATTEMPTS) break;
     }
 
     return answered;
@@ -809,8 +814,8 @@ bool Ag32Manager::bring_up(bool reset) {
     this->missed_polls = 0U;
 
     HelloInfo hello;
-    bool      cameras_ok = false;
-    bool      answered = this->contact(reset, hello, cameras_ok);
+    std::size_t healthy_cameras = 0U;
+    bool        answered = this->contact(reset, hello, healthy_cameras);
 
     // The AG32 must run the images this application carries
     // (hdl repo docs/FIRMWARE_UPDATE.md, "Boot sequence"). A silent AG32
@@ -836,7 +841,7 @@ bool Ag32Manager::bring_up(bool reset) {
 
         for (std::uint32_t attempt = 1U; attempt <= PROGRAM_ATTEMPTS && !flashed; attempt++) flashed = this->program_ag32();
 
-        if (flashed) answered = this->contact(true, hello, cameras_ok);
+        if (flashed) answered = this->contact(true, hello, healthy_cameras);
         if (!flashed || (answered && !this->paired(hello))) {
             if (flashed) ESP_LOGE(TAG, "the AG32 still reports other images after programming");
             this->totals.bring_ups++;
@@ -865,9 +870,17 @@ bool Ag32Manager::bring_up(bool reset) {
         return false;
     }
 
-    if (!cameras_ok) {
-        ESP_LOGE(TAG, "a camera is still not ready after %u AG32 resets", (unsigned) BRING_UP_ATTEMPTS);
+    // Capture needs one camera; the AG32 leaves the bad ones out of it and
+    // reports them (CAMERA_FAULT, the STATUS camera bytes). Only a device
+    // without any camera is a fault.
+    if (healthy_cameras == 0U) {
+        ESP_LOGE(TAG, "no camera is ready after %u AG32 resets, capture cannot start", (unsigned) BRING_UP_ATTEMPTS);
         if (this->record_fault != nullptr) this->record_fault(FAULT_CAMERA);
+    } else if (healthy_cameras < CAMERA_COUNT) {
+        ESP_LOGW(TAG,
+                 "%u of %u cameras are ready, the AG32 leaves the others out of capture",
+                 (unsigned) healthy_cameras,
+                 (unsigned) CAMERA_COUNT);
     }
 
     portENTER_CRITICAL(&this->lock);

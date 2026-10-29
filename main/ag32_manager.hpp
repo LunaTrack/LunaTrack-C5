@@ -200,7 +200,7 @@ private:
     void stop_unwanted_capture();
     void execute(const Command& command);
     bool bring_up(bool reset);
-    bool contact(bool reset, HelloInfo& hello, bool& cameras_ok);
+    bool contact(bool reset, HelloInfo& hello, std::size_t& healthy_cameras);
     bool paired(const HelloInfo& hello) const;
     bool program_ag32();
     bool wait_booted(std::uint32_t timeout_ms);

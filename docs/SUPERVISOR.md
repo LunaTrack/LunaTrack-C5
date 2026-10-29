@@ -32,10 +32,13 @@ there.
    embedded AG32 images and program the AG32 over SWD if needed
    (`docs/FIRMWARE_UPDATE.md`). Then send `SET_LOG_LEVEL` and the saved
    capture profile.
-4. **Cameras.** Every camera must report present and configured in `HELLO`
-   and in the replies to the profile. A missing camera is retried by resetting
-   the AG32 up to 3 times. The FPGA capture lifecycle waits for all three
-   cameras, so one bad camera already makes capture impossible.
+4. **Cameras.** A camera is ready when it reports present and configured in
+   `HELLO`, without a fault. A camera that is not ready is retried by resetting
+   the AG32 up to 3 times, since it may come up the next time. A camera that
+   stays bad is no fault: the AG32 leaves it out of capture and reports it
+   (`CAMERA_FAULT`, the `STATUS` camera bytes), and the C5 only logs a warning.
+   Only when no camera is ready does the C5 record the camera fault, because
+   capture cannot start then.
 5. **Wi-Fi.** Without stored credentials, record *no Wi-Fi credentials* and
    enter `SETUP`. Otherwise start the station on the configured band.
 6. **RUN.** Once the station has an address, start the control server and
@@ -78,7 +81,7 @@ with `DEVICE_INFO`:
 | 2 | Wi-Fi station failure | No address 120 s after starting with stored credentials, or 3 authentication failures in a row |
 | 3 | AG32 unreachable | No `HELLO` after 3 resets and after programming |
 | 4 | AG32 programming failed | SWD programming failed twice |
-| 5 | Camera fault | A camera still missing or failing its configuration after 3 AG32 resets |
+| 5 | Camera fault | No camera ready after 3 AG32 resets (one or two bad cameras are left out of capture, not a fault) |
 | 6 | Capture fault loop | 5 AG32 capture faults within 60 s, or `START_CAPTURE` unacknowledged 3 times in a row |
 | 7 | No Wi-Fi credentials | Nothing stored |
 
