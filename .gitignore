@@ -60,6 +60,7 @@ dist/
 venv/
 .venv/
 env/
+.envrc
 
 # Language Servers
 .clangd/
@@ -83,3 +84,10 @@ Desktop.ini
 
 # Wi-Fi credentials (copy components/wifi_link/secrets.hpp.example)
 components/wifi_link/secrets.hpp
+
+# fv2ctl.py
+tools/.fv2ctl_sessions.json
+/pushed/
+
+# The hw-test project's editor state (machine paths), like the root .vscode/settings.json
+test_apps/hw_test/.vscode/

@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>facial-v2 setup</title>
+<style>
+:root{--bg:#f2f3f5;--card:#fff;--fg:#1b1d21;--dim:#6a7079;--bd:#d5d8dd;--ac:#1a6fd4;--acfg:#fff;--err:#c62828;--warn:#b26a00;--ok:#2e7d32;--code:#f6f7f8}
+@media (prefers-color-scheme:dark){:root{--bg:#121316;--card:#1d1f24;--fg:#e6e8eb;--dim:#9096a0;--bd:#33373e;--ac:#4a97ee;--acfg:#06111f;--err:#ef6b6b;--warn:#e0a24a;--ok:#6fc276;--code:#15171a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:640px;margin:0 auto;padding:12px}
+h1{font-size:1.25rem;margin:4px 0 12px}
+section{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:12px;margin-bottom:12px}
+h2{font-size:1.05rem;margin:0 0 8px}
+label{display:block;font-size:.85rem;color:var(--dim);margin:8px 0 2px}
+input,select,button{font:inherit;color:var(--fg)}
+input,select{width:100%;padding:8px;border:1px solid var(--bd);border-radius:6px;background:var(--bg)}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px}
+.row.t0{margin-top:0}
+.row>input{flex:1;min-width:0;width:auto}
+button{padding:8px 12px;border:1px solid var(--bd);border-radius:6px;background:var(--card);cursor:pointer}
+button.p{background:var(--ac);border-color:var(--ac);color:var(--acfg)}
+button.d{color:var(--err);border-color:var(--err)}
+button:disabled{opacity:.5;cursor:default}
+dl{display:grid;grid-template-columns:auto 1fr;gap:2px 12px;margin:0}
+dt{color:var(--dim)}dd{margin:0;word-break:break-word}
+.small{font-size:.8rem;color:var(--dim);margin:6px 0 0}
+.err{color:var(--err);font-size:.85rem;margin-top:4px}
+.mono{font-family:ui-monospace,Menlo,Consolas,monospace}
+.banner{position:sticky;top:0;z-index:5;background:var(--warn);color:#fff;text-align:center;padding:4px;font-size:.85rem}
+.notice{background:var(--ac);color:var(--acfg);padding:14px;border-radius:8px;margin-bottom:12px;text-align:center;font-weight:600}
+ul.nets{list-style:none;margin:8px 0 0;padding:0}
+ul.nets li{display:flex;gap:8px;justify-content:space-between;padding:8px;border:1px solid var(--bd);border-radius:6px;margin-bottom:4px;cursor:pointer}
+ul.nets li:hover{border-color:var(--ac)}
+ul.nets .n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ul.nets .m{color:var(--dim);white-space:nowrap;font-size:.8rem}
+.key{display:block;margin-top:8px;padding:8px;background:var(--code);border:1px solid var(--bd);border-radius:6px;word-break:break-all;user-select:all}
+.key.big{font-size:1.15rem;border-color:var(--warn)}
+#logs{max-height:50vh;overflow:auto;background:var(--code);border:1px solid var(--bd);border-radius:6px;padding:6px;font:12px/1.35 ui-monospace,Menlo,Consolas,monospace}
+#logs div{white-space:pre-wrap;word-break:break-all}
+.l0{color:var(--err)}.l1{color:var(--warn)}.l3{color:var(--dim)}.sk{color:var(--dim);font-style:italic}
+fieldset{border:0;padding:0;margin:0}
+fieldset:disabled{opacity:.55}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div id="net" class="banner" hidden>Connection lost, retrying&hellip;</div>
+<main>
+<h1>facial-v2 setup</h1>
+<div id="notice" class="notice" role="status" hidden></div>
+
+<section>
+<h2>Status</h2>
+<dl id="st"><dt>Status</dt><dd>Loading&hellip;</dd></dl>
+<p id="cd" class="small" hidden></p>
+</section>
+
+<section>
+<h2>Wi-Fi</h2>
+<div class="row t0"><button id="scan" type="button">Scan</button><span id="scanmsg" class="small"></span></div>
+<ul id="nets" class="nets"></ul>
+<label for="ssid">SSID</label>
+<input id="ssid" autocomplete="off" autocapitalize="none" spellcheck="false">
+<label for="pw">Password</label>
+<div class="row t0"><input id="pw" type="password" autocomplete="off" autocapitalize="none" spellcheck="false"><button id="pwt" type="button">Show</button></div>
+<label for="band">Band</label>
+<select id="band"><option value="0">5 GHz only</option><option value="1">2.4 GHz only</option><option value="2">Both, prefer 5 GHz</option></select>
+<p class="small">Testing a 5 GHz network moves this access point's channel; your phone may drop off briefly and rejoin.</p>
+<div class="row"><button id="wtest" type="button">Test connection</button><button id="wsave" type="button" class="p">Save and restart</button></div>
+<div id="wres" class="small" role="status"></div>
+<div id="werr" class="err"></div>
+</section>
+
+<section>
+<h2>Device</h2>
+<label for="dname">Device name</label>
+<div class="row t0"><input id="dname" maxlength="32" autocomplete="off"><button id="dsave" type="button">Save</button></div>
+<div id="derr" class="err"></div>
+<p class="small">Empty restores the default name.</p>
+<div class="row"><button id="kshow" type="button">Show key</button><button id="kgen" type="button" class="d">Generate new key</button></div>
+<code id="key" class="key mono" hidden></code>
+<div class="row" id="krow" hidden><button id="kcopy" type="button">Copy</button><span id="kmsg" class="small"></span></div>
+<div id="kerr" class="err"></div>
+</section>
+
+<section>
+<h2>Logs</h2>
+<div class="row t0" style="margin-bottom:8px"><button id="lpause" type="button">Pause</button></div>
+<div id="logs" role="log" aria-live="off"></div>
+<div class="row"><button id="ldl" type="button">Download logs</button><button id="lrec" type="button">Record next boot</button><button id="lclr" type="button" class="d">Clear logs</button></div>
+<div id="lstate" class="small" role="status"></div>
+<div id="lerr" class="err"></div>
+</section>
+
+<section>
+<h2>Firmware</h2>
+<div class="row t0"><input id="fw" type="file" accept=".bin" aria-label="Firmware image"><button id="fup" type="button" class="p">Upload</button></div>
+<div id="fres" class="small" role="status"></div>
+<div class="row" id="frow" hidden><button id="frestart" type="button" class="p">Restart now</button></div>
+<div id="ferr" class="err"></div>
+</section>
+
+<section>
+<h2>Actions</h2>
+<div class="row t0"><button id="arestart" type="button" class="p">Restart in normal mode</button><button id="areset" type="button" class="d">Factory reset</button></div>
+<div id="aerr" class="err"></div>
+</section>
+</main>
+<script>
+(function(){
+'use strict';
+var $=function(i){return document.getElementById(i)};
+var stopped=false,stored=null,timeoutAt=0,prefilled=false,netBad=false;
+
+function fail(){netBad=true;$('net').hidden=false}
+function good(){if(netBad){netBad=false;$('net').hidden=true}}
+
+// Resolves with parsed JSON, rejects with {msg,net}.
+function api(method,path,body){
+  var o={method:method,cache:'no-store'};
+  if(body)o.body=new URLSearchParams(body);
+  return fetch(path,o).then(function(r){
+    return r.text().then(function(t){
+      var j=null;try{j=JSON.parse(t)}catch(e){}
+      if(!r.ok)throw {msg:(j&&j.error)||('HTTP '+r.status),net:false};
+      if(!j)throw {msg:'Bad response',net:false};
+      return j;
+    });
+  },function(){throw {msg:'Connection lost',net:true}});
+}
+function setErr(id,e){$(id).textContent=e?(e.msg||String(e)):''}
+// Run a request for a control; show its error inline.
+function guard(id,p){
+  setErr(id,null);
+  return p.then(function(r){good();return r},function(e){setErr(id,e);throw e});
+}
+function done(msg){
+  stopped=true;
+  var n=$('notice');n.textContent=msg;n.hidden=false;
+  document.querySelectorAll('button,input,select').forEach(function(x){x.disabled=true});
+  $('net').hidden=true;
+  window.scrollTo(0,0);
+}
+function bytes(s){return new TextEncoder().encode(s).length}
+
+// ---- Status ----
+var FAULTS={0:'Setup requested (BOOT button or PC)',1:'Crash loop',2:'Wi-Fi station failure',3:'AG32 unreachable',4:'AG32 programming failed',5:'Camera fault',6:'Capture fault loop',7:'No Wi-Fi credentials'};
+function faultText(c){return FAULTS[c]||('Fault '+c)}
+function camText(s){
+  if((s&7)===3)return 'OK';
+  var p=[];
+  if(!(s&1))p.push('not present');
+  if(!(s&2))p.push('not configured');
+  if(s&4)p.push('faulted');
+  return p.join(', ');
+}
+function hms(s){
+  s=Math.max(0,Math.floor(s));
+  var h=Math.floor(s/3600),m=Math.floor(s%3600/60);
+  return (h?h+'h ':'')+(h||m?m+'m ':'')+(s%60)+'s';
+}
+function mmss(s){s=Math.max(0,s);return Math.floor(s/60)+':'+('0'+(s%60)).slice(-2)}
+function renderStatus(s){
+  var f=s.fault||{},a=s.ag32||{},rows=[
+    ['Device',s.device_name],['Access point',s.ap_ssid],
+    ['Setup reason',f.code+' - '+faultText(f.code)],
+    ['Faults recorded',f.total],['Uptime',hms(s.uptime_s)],
+    ['Boots without healthy run',s.boots],['Reset reason',s.reset_reason],
+    ['C5 version',s.c5_version],
+    ['AG32',a.ready?'ready':'not ready'],['AG32 version',a.version],['Bitstream',a.bitstream],
+    ['Joined stations',s.stations]];
+  (a.cameras||[]).forEach(function(c,i){
+    rows.push(['Camera '+(i+1),camText(c.status)+' (chip 0x'+Number(c.chip_id).toString(16)+')']);
+  });
+  var dl=$('st');dl.textContent='';
+  rows.forEach(function(r){
+    var dt=document.createElement('dt'),dd=document.createElement('dd');
+    dt.textContent=r[0];dd.textContent=(r[1]===undefined||r[1]===null)?'':String(r[1]);
+    dl.appendChild(dt);dl.appendChild(dd);
+  });
+  timeoutAt=s.timeout_s>0?Date.now()+s.timeout_s*1000:0;
+  tick();
+  stored=(s.wifi&&s.wifi.stored)?s.wifi:null;
+  if(!prefilled){
+    prefilled=true;
+    $('dname').value=s.device_name||'';
+    if(stored){$('ssid').value=stored.ssid||'';$('band').value=String(stored.band)}
+    syncPw();
+  }
+}
+function tick(){
+  var c=$('cd');
+  if(stopped||!timeoutAt){c.hidden=true;return}
+  c.hidden=false;
+  c.textContent='Restarting into normal mode in '+mmss(Math.round((timeoutAt-Date.now())/1000))+' unless you make changes.';
+}
+function pollStatus(){
+  if(stopped)return;
+  api('GET','/api/status').then(function(s){good();renderStatus(s);renderLogs(s.logs)},fail)
+    .then(function(){setTimeout(pollStatus,5000)});
+}
+
+// ---- Wi-Fi ----
+function keepPw(){return !!stored&&$('ssid').value===stored.ssid&&$('pw').value===''}
+function syncPw(){$('pw').placeholder=keepPw()?'unchanged':''}
+$('ssid').addEventListener('input',syncPw);
+$('pw').addEventListener('input',syncPw);
+$('pwt').onclick=function(){
+  var p=$('pw'),h=p.type==='password';
+  p.type=h?'text':'password';this.textContent=h?'Hide':'Show';
+};
+function bars(r){return r>=-55?4:r>=-65?3:r>=-75?2:1}
+$('scan').onclick=function(){
+  var b=this;b.disabled=true;setErr('werr',null);
+  $('scanmsg').textContent='Scanning…';$('nets').textContent='';
+  api('GET','/api/scan').then(function(r){
+    good();
+    var list=r.networks||[];
+    $('scanmsg').textContent=list.length?'':'No networks found.';
+    list.forEach(function(n){
+      var li=document.createElement('li'),a=document.createElement('span'),m=document.createElement('span');
+      a.className='n';a.textContent=n.ssid;
+      m.className='m';
+      m.textContent=n.band+' GHz · ch '+n.channel+' · '+'▂▄▆█'.slice(0,bars(n.rssi))+' '+n.rssi+' dBm'+(n.auth==='open'?'':' \u{1F512}');
+      li.appendChild(a);li.appendChild(m);
+      li.onclick=function(){
+        $('ssid').value=n.ssid;
+        $('band').value=n.band==='5'?'0':'1';
+        syncPw();$('pw').focus();
+      };
+      $('nets').appendChild(li);
+    });
+  },function(e){$('scanmsg').textContent='';setErr('werr',e);if(e.net)fail()})
+  .then(function(){b.disabled=false});
+};
+function validate(){
+  var s=$('ssid').value,p=$('pw').value,n=bytes(s);
+  if(n<1||n>32)return 'SSID must be 1 to 32 bytes.';
+  if(p&&!(p.length>=8&&p.length<=63)&&!/^[0-9a-fA-F]{64}$/.test(p))return 'Password must be 8 to 63 characters, or 64 hex digits.';
+  return '';
+}
+function reason(c){
+  if(c===2||c===15||c===204)return 'wrong password?';
+  if(c===201)return 'network not found';
+  if(c===202||c===203)return 'authentication failed';
+  if(c===0)return 'timed out';
+  return 'reason '+c;
+}
+$('wtest').onclick=function(){
+  var v=validate();if(v){setErr('werr',{msg:v});return}
+  var b=this;b.disabled=true;$('wres').textContent='Testing…';
+  function end(t){$('wres').textContent=t;b.disabled=false}
+  var o={ssid:$('ssid').value,password:$('pw').value};if(keepPw())o.keep_password='1';
+  guard('werr',api('POST','/api/wifi/test',o)).then(function(){
+    var t0=Date.now();
+    (function poll(){
+      if(stopped)return;
+      function again(){
+        if(Date.now()-t0>40000)end('No result from the device. Try again.');
+        else setTimeout(poll,1000);
+      }
+      api('GET','/api/wifi/test').then(function(r){
+        good();
+        if(r.state==='connected')end('Connected: address '+r.address+', channel '+r.channel+'.');
+        else if(r.state==='failed')end('Failed: '+reason(r.reason)+'.');
+        else again();
+      },again); // tolerate drops while the AP channel moves
+    })();
+  },function(){end('')});
+};
+$('wsave').onclick=function(){
+  var v=validate();if(v){setErr('werr',{msg:v});return}
+  var ssid=$('ssid').value,o={ssid:ssid,password:$('pw').value,band:$('band').value};
+  if(keepPw())o.keep_password='1';
+  guard('werr',api('POST','/api/wifi',o)).then(function(){
+    done('Saved. The device restarts and joins '+ssid+'. You can close this page.');
+  },function(){});
+};
+
+// ---- Device ----
+$('dsave').onclick=function(){
+  var n=$('dname').value;
+  if(n&&!/^[\x20-\x7e]{1,32}$/.test(n)){setErr('derr',{msg:'Name must be 1 to 32 printable ASCII characters.'});return}
+  guard('derr',api('POST','/api/device',{name:n})).then(function(r){$('dname').value=r.name},function(){});
+};
+var keyShown=false;
+function showKey(k,big){
+  var e=$('key');e.textContent=k;e.hidden=false;e.className='key mono'+(big?' big':'');
+  $('krow').hidden=false;$('kmsg').textContent=big?'Write it down now.':'';
+  keyShown=true;$('kshow').textContent='Hide key';
+}
+$('kshow').onclick=function(){
+  if(keyShown){keyShown=false;$('key').hidden=true;$('krow').hidden=true;this.textContent='Show key';return}
+  guard('kerr',api('GET','/api/key')).then(function(r){showKey(r.key,false)},function(){});
+};
+$('kcopy').onclick=function(){
+  var m=$('kmsg');
+  function fb(){
+    var r=document.createRange();r.selectNodeContents($('key'));
+    var s=getSelection();s.removeAllRanges();s.addRange(r);
+    var ok=false;try{ok=document.execCommand('copy')}catch(e){}
+    m.textContent=ok?'Copied.':'Selected; copy it manually.';
+  }
+  if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText($('key').textContent).then(function(){m.textContent='Copied.'},fb);
+  else fb();
+};
+$('kgen').onclick=function(){
+  if(!confirm('Generate a new device key?\n\nAll paired PCs must pair again, and this access point\'s password changes at the next start.'))return;
+  guard('kerr',api('POST','/api/key',{confirm:'regenerate'})).then(function(r){showKey(r.key,true)},function(){});
+};
+
+// ---- Logs ----
+var cursor=null,paused=false,lineCount=0;
+$('lpause').onclick=function(){paused=!paused;this.textContent=paused?'Resume':'Pause'};
+function addLine(txt,cls){
+  var box=$('logs'),d=document.createElement('div');
+  d.textContent=txt;if(cls)d.className=cls;
+  box.appendChild(d);lineCount++;
+  while(lineCount>500){box.removeChild(box.firstChild);lineCount--}
+}
+function pollLogs(){
+  if(stopped)return;
+  if(paused){setTimeout(pollLogs,2000);return}
+  var more=false;
+  api('GET','/api/logs'+(cursor===null?'':'?cursor='+encodeURIComponent(cursor))).then(function(r){
+    good();
+    var box=$('logs'),atEnd=box.scrollHeight-box.scrollTop-box.clientHeight<24,ls=r.lines||[];
+    if(r.skipped>0)addLine('… '+r.skipped+' lines skipped','sk');
+    ls.forEach(function(l){
+      addLine('['+(l.t/1000).toFixed(1)+' s] '+l.src+' '+'EWID'.charAt(l.level)+' '+l.text,'l'+l.level);
+    });
+    cursor=r.next;more=ls.length>=32;
+    if(atEnd)box.scrollTop=box.scrollHeight;
+  },fail).then(function(){setTimeout(pollLogs,more?200:2000)});
+}
+
+// Stored logs: the export, the one-shot flash recording of the next boot, and
+// clearing (docs/DIAGNOSTIC_LOGS.md in the hdl repo). flags as in DEVICE_INFO.
+var logFlags=0;
+function renderLogs(l){
+  if(!l)return;
+  var f=l.flags,t=[];
+  logFlags=f;
+  if(f&2)t.push('This boot is being recorded to flash.');
+  else if(f&16)t.push('Erasing the recording area…');
+  if(f&1)t.push('The next boot will be recorded to flash.');
+  if(f&4)t.push('A recording of an earlier boot is stored'+(f&8?' (the area is full).':'.'));
+  $('lstate').textContent='Boot #'+l.boot+'. '+(t.join(' ')||'No recording stored.');
+  $('lrec').textContent=f&1?'Cancel recording':'Record next boot';
+  $('lrec').disabled=!!(f&2);$('lclr').disabled=!!(f&2);
+}
+function refreshLogs(){api('GET','/api/status').then(function(s){good();renderLogs(s.logs)},fail)}
+$('ldl').onclick=function(){location.href='/logs.txt'};
+$('lrec').onclick=function(){
+  var arm=logFlags&1?0:1;
+  if(arm&&!confirm('Record the next boot to flash?\n\nThe whole log of the next boot is kept even through a power cut. It replaces any stored recording. Restart afterwards to start it.'))return;
+  guard('lerr',api('POST','/api/logs/record',{arm:String(arm)})).then(refreshLogs,function(){});
+};
+$('lclr').onclick=function(){
+  if(!confirm('Clear the stored logs?\n\nErases the fault history, the recording and the previous boot log.'))return;
+  guard('lerr',api('POST','/api/logs/clear',{confirm:'clear'})).then(refreshLogs,function(){});
+};
+
+// ---- Firmware ----
+$('fup').onclick=function(){
+  var f=$('fw').files[0];setErr('ferr',null);$('frow').hidden=true;
+  if(!f){setErr('ferr',{msg:'Choose a .bin file first.'});return}
+  var b=this,x=new XMLHttpRequest();
+  function end(t,e){b.disabled=false;$('fres').textContent=t;if(e)setErr('ferr',{msg:e})}
+  b.disabled=true;$('fres').textContent='Uploading 0%';
+  x.open('POST','/api/firmware');
+  x.setRequestHeader('Content-Type','application/octet-stream');
+  x.upload.onprogress=function(e){
+    if(e.lengthComputable)$('fres').textContent=(e.loaded<e.total?'Uploading ':'Verifying ')+Math.floor(e.loaded*100/e.total)+'%';
+  };
+  x.onload=function(){
+    var j=null;try{j=JSON.parse(x.responseText)}catch(e){}
+    if(x.status===200&&j&&j.ok){
+      end('Uploaded '+j.bytes+' bytes. The new firmware runs after a restart.');
+      $('frow').hidden=false;
+    }else end('',(j&&j.error)||('HTTP '+x.status));
+  };
+  x.onerror=function(){end('','Upload failed: connection lost.')};
+  x.send(f);
+};
+$('frestart').onclick=function(){$('arestart').click()};
+
+// ---- Actions ----
+$('arestart').onclick=function(){
+  guard('aerr',api('POST','/api/restart')).then(function(){
+    done('Restarting into normal mode. You can close this page.');
+  },function(){});
+};
+$('areset').onclick=function(){
+  if(!confirm('Factory reset?\n\nErases Wi-Fi settings, sessions and settings. The device key stays.'))return;
+  guard('aerr',api('POST','/api/factory_reset',{confirm:'reset'})).then(function(){
+    done('Factory reset done. The device restarts. You can close this page.');
+  },function(){});
+};
+
+setInterval(tick,1000);
+pollStatus();pollLogs();
+})();
+</script>
+</body>
+</html>

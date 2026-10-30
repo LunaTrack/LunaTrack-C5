@@ -12,7 +12,7 @@
 #include "udp_forwarder.hpp"
 #include "wifi_link.hpp"
 
-// facial_v2 C5 hw-test, stages 5 to 7 of the board bring-up (facial_v2_hdl
+// facial_v2 C5 hw-test, stages 5 to 7 of the board bring-up (hdl repo
 // docs/HW_TEST_BRINGUP.md): receives AG32 records over SPI QIO, exchanges
 // control frames over UART1 and prints a report every second on the console
 // (UART0 and USB Serial/JTAG). While a PC streams (stage 6), each record goes to
@@ -94,9 +94,18 @@ extern "C" void app_main() {
     std::printf("CRC-32 self-test: 0x%08X (expect 0xCBF43926)\n",
                 (unsigned) hw_test::crc32_final(hw_test::crc32_update(hw_test::CRC32_INITIAL, check, sizeof(check))));
 
-    wifi.start();
+    // The hw-test has no NVS provisioning: the credentials come from the
+    // development seed, on 5 GHz at 20 dBm (the WifiSettings defaults).
+    c5::WifiSettings settings;
+
+    if (!c5::dev_seed_wifi(settings)) {
+        std::printf("No Wi-Fi credentials: copy components/wifi_link/secrets.hpp.example to secrets.hpp and fill it in\n");
+        while (true) vTaskDelay(portMAX_DELAY);
+    }
+
+    wifi.start(settings);
     forwarder.start();
-    server.start(forwarder);
+    server.start(forwarder, control);
     receiver.start(router, true);
     control.start();
     std::printf("SPI2 slave HD QIO ready, READY high; UART1 control at 921600; Wi-Fi 5 GHz station started\n");

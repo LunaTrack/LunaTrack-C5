@@ -19,7 +19,12 @@ constexpr std::uint32_t QUERY_TIMEOUT_MS = 100U;
 constexpr std::uint32_t COMMAND_TIMEOUT_MS = 1000U;
 constexpr std::uint32_t COMMAND_BACKOFF_MS = 1000U;
 
-constexpr std::size_t STATUS_PAYLOAD_BYTES = 8U;
+// UART v2: request type, then the STATUS result (protocol/uart/CONTROL_UART.md):
+// capture state at 1, epoch at 2, records sent at 4, camera status at 40.
+constexpr std::size_t  STATUS_PAYLOAD_BYTES = 1U + 46U;
+constexpr std::size_t  HELLO_PAYLOAD_MIN_BYTES = 1U + 28U;
+constexpr std::uint8_t STATE_STARTING = 1U;
+constexpr std::uint8_t STATE_RUNNING = 2U;
 
 // Replies are printed in full a few times; later only failures are printed.
 constexpr std::uint32_t REPLY_REPORTS = 4U;
@@ -33,18 +38,80 @@ std::uint32_t read_le32(const std::uint8_t* source) {
            | ((std::uint32_t) source[3] << 24U);
 }
 
+// AG32 log lines and events, printed as they arrive.
+void print_unsolicited(const c5::ControlFrame& frame) {
+    if (frame.type == c5::CONTROL_LOG && frame.payload_bytes >= 7U) {
+        static const char* const LEVELS[] = { "E", "W", "I", "D" };
+        const unsigned           dropped = read_le16(frame.payload + 1U);
+
+        std::printf("AG32 %s %u: %.*s%s\n",
+                    frame.payload[0] < 4U ? LEVELS[frame.payload[0]] : "?",
+                    (unsigned) read_le32(frame.payload + 3U),
+                    (int) (frame.payload_bytes - 7U),
+                    (const char*) frame.payload + 7U,
+                    dropped != 0U ? " (lines dropped before)" : "");
+        return;
+    }
+
+    if (frame.type == c5::CONTROL_EVENT && frame.payload_bytes >= 1U) {
+        std::printf("AG32 event %u:", (unsigned) frame.payload[0]);
+        for (std::size_t index = 1U; index < frame.payload_bytes; index++) std::printf(" %02X", (unsigned) frame.payload[index]);
+        std::printf("\n");
+    }
+}
+
 } // namespace
 
 void ControlClient::start() {
+    this->link.set_unsolicited_handler(print_unsolicited);
     this->link.start();
+}
+
+bool ControlClient::request_configure(const std::uint8_t* payload, std::size_t bytes, ConfigureDone done, void* context) {
+    if (bytes > c5::CONTROL_MAX_PAYLOAD_BYTES) return false;
+
+    portENTER_CRITICAL(&this->configure_lock);
+    const bool free = !this->configure_pending;
+    if (free) {
+        this->configure_pending = true;
+        this->configure_bytes = bytes;
+        for (std::size_t index = 0U; index < bytes; index++) this->configure_payload[index] = payload[index];
+        this->configure_done = done;
+        this->configure_context = context;
+    }
+    portEXIT_CRITICAL(&this->configure_lock);
+
+    return free;
+}
+
+void ControlClient::run_configure() {
+    if (!this->configure_pending) return;
+
+    c5::ControlFrame request;
+    c5::ControlFrame reply;
+
+    request.type = c5::CONTROL_CONFIGURE_CAPTURE;
+    request.payload_bytes = (std::uint16_t) this->configure_bytes;
+    for (std::size_t index = 0U; index < this->configure_bytes; index++) request.payload[index] = this->configure_payload[index];
+
+    const bool answered = this->link.exchange(request, COMMAND_TIMEOUT_MS, reply);
+
+    if (this->configure_done != nullptr) this->configure_done(answered ? &reply : nullptr, this->configure_context);
+
+    portENTER_CRITICAL(&this->configure_lock);
+    this->configure_pending = false;
+    portEXIT_CRITICAL(&this->configure_lock);
 }
 
 void ControlClient::run(bool (*capture_wanted)()) {
     std::uint32_t tick = 0U;
 
     while (true) {
-        vTaskDelay(pdMS_TO_TICKS(TICK_MS));
+        // Waiting on the UART instead of sleeping prints AG32 log lines as they come.
+        this->link.drain(TICK_MS);
         tick++;
+
+        this->run_configure();
 
         const bool wanted = capture_wanted();
 
@@ -88,7 +155,9 @@ bool ControlClient::query(std::uint8_t type, bool& capture_active) {
 
     if (!this->exchange(type, QUERY_TIMEOUT_MS, reply)) return false;
 
-    if (reply.type != c5::CONTROL_ACK || reply.payload_bytes != STATUS_PAYLOAD_BYTES) {
+    const std::size_t expected_bytes = type == c5::CONTROL_HELLO ? HELLO_PAYLOAD_MIN_BYTES : STATUS_PAYLOAD_BYTES;
+
+    if (reply.type != c5::CONTROL_ACK || reply.payload_bytes < expected_bytes || reply.payload[0] != type) {
         std::printf("control: %s answered with type 0x%02X, %u payload bytes\n",
                     type == c5::CONTROL_HELLO ? "HELLO" : "STATUS",
                     (unsigned) reply.type,
@@ -96,17 +165,50 @@ bool ControlClient::query(std::uint8_t type, bool& capture_active) {
         return false;
     }
 
-    this->totals.last_records_sent = read_le32(reply.payload + 2U);
-    capture_active = reply.payload[6] != 0U;
+    if (type == c5::CONTROL_HELLO) {
+        // HELLO result after the request type: version 1, boot_id 2, reset cause 6,
+        // state 7, epoch 8, XCLK 10, cameras 14 (status, chip ID), bitstream hash 20,
+        // firmware version 28.
+        const std::uint8_t* result = reply.payload;
+        capture_active = result[7] == STATE_STARTING || result[7] == STATE_RUNNING;
+        if (this->reports < REPLY_REPORTS) {
+            this->reports++;
+            std::printf("control: HELLO v%u, boot %08X, reset %u, state %u, epoch %u, XCLK %u Hz, cameras %02X/%02X "
+                        "%02X/%02X %02X/%02X, bitstream %02X%02X%02X%02X, firmware %.*s\n",
+                        (unsigned) result[1],
+                        (unsigned) read_le32(result + 2U),
+                        (unsigned) result[6],
+                        (unsigned) result[7],
+                        (unsigned) read_le16(result + 8U),
+                        (unsigned) read_le32(result + 10U),
+                        (unsigned) result[14],
+                        (unsigned) result[15],
+                        (unsigned) result[16],
+                        (unsigned) result[17],
+                        (unsigned) result[18],
+                        (unsigned) result[19],
+                        (unsigned) result[20],
+                        (unsigned) result[21],
+                        (unsigned) result[22],
+                        (unsigned) result[23],
+                        (int) result[28],
+                        (const char*) result + 29U);
+        }
+        return true;
+    }
+
+    this->totals.last_records_sent = read_le32(reply.payload + 4U);
+    capture_active = reply.payload[1] == STATE_STARTING || reply.payload[1] == STATE_RUNNING;
 
     if (this->reports < REPLY_REPORTS) {
         this->reports++;
-        std::printf("control: %s ACK, epoch %u, records sent %u, capture active %u, ready %u, round trip %u us\n",
-                    type == c5::CONTROL_HELLO ? "HELLO" : "STATUS",
-                    (unsigned) read_le16(reply.payload),
+        std::printf("control: STATUS ACK, state %u, epoch %u, records sent %u, cameras %02X %02X %02X, round trip %u us\n",
+                    (unsigned) reply.payload[1],
+                    (unsigned) read_le16(reply.payload + 2U),
                     (unsigned) this->totals.last_records_sent,
-                    (unsigned) reply.payload[6],
-                    (unsigned) reply.payload[7],
+                    (unsigned) reply.payload[40],
+                    (unsigned) reply.payload[41],
+                    (unsigned) reply.payload[42],
                     (unsigned) this->link.counters().round_trip_us);
     }
 
@@ -130,13 +232,16 @@ bool ControlClient::command(std::uint8_t type) {
     }
 
     if (reply.type != expected) {
-        std::printf("control: %s answered with type 0x%02X (NACK 0x81: refused or the capture faulted)\n",
+        std::printf("control: %s answered with type 0x%02X, reason %u, detail %u (NACK 0x81: refused or faulted)\n",
                     name,
-                    (unsigned) reply.type);
+                    (unsigned) reply.type,
+                    reply.payload_bytes >= 3U ? (unsigned) reply.payload[1] : 0U,
+                    reply.payload_bytes >= 3U ? (unsigned) reply.payload[2] : 0U);
         return false;
     }
 
-    if (expected == c5::CONTROL_EPOCH_STARTED && reply.payload_bytes >= 2U) this->totals.capture_epoch = read_le16(reply.payload);
+    if (expected == c5::CONTROL_EPOCH_STARTED && reply.payload_bytes >= 3U)
+        this->totals.capture_epoch = read_le16(reply.payload + 1U);
 
     std::printf("control: %s done in %u us%s",
                 name,

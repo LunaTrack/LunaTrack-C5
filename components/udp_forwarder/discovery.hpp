@@ -9,7 +9,7 @@ struct netconn;
 
 namespace c5 {
 
-// Control v2 DISCOVERY datagram (facial_v2_hdl protocol/v2/CONTROL_UDP.md),
+// Control v2 DISCOVERY datagram (hdl repo protocol/v2/CONTROL_UDP.md),
 // broadcast to DISCOVERY_PORT, or sent unicast as the answer to a PROBE. It
 // goes out from the control connection, so its source port tells the PC where
 // to send control requests.
