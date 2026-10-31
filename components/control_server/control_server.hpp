@@ -47,10 +47,11 @@ public:
     // Sends EVENT event with data to the connected PC, if any.
     void send_event(std::uint8_t event, const std::uint8_t* data, std::size_t data_bytes);
 
-    // Ends the active connection, if any (for example an encrypted one when the
-    // AG32 rebooted). The data stream stops at once; the rest follows in the
-    // server task. Ends only the connection that is active when called, never a
-    // newer one.
+    // Ends the active connection, if any: an encrypted one that must not go on
+    // under its data key (the AG32 rebooted, epochs or the key ran out), so the
+    // PC gets CONNECTION_ENDING REKEY. The data stream stops at once; the rest
+    // follows in the server task. Ends only the connection that is active when
+    // called, never a newer one.
     void end_connection(const char* why);
 
     bool connected() const;

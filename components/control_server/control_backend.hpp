@@ -18,6 +18,7 @@ constexpr std::uint8_t PC_DEVICE_ACTION = 0x09U;
 constexpr std::uint8_t PC_UPDATE_BEGIN = 0x0AU;
 constexpr std::uint8_t PC_UPDATE_STATUS = 0x0BU;
 constexpr std::uint8_t PC_LOG_READ = 0x0CU;
+constexpr std::uint8_t PC_DISCONNECT = 0x0DU;
 
 constexpr std::uint8_t REASON_OK = 0U;
 constexpr std::uint8_t REASON_UNSUPPORTED = 5U;
@@ -28,6 +29,7 @@ constexpr std::uint8_t REASON_INVALID_STATE = 9U;
 constexpr std::uint8_t REASON_INVALID_PARAM = 10U;
 constexpr std::uint8_t REASON_DENIED = 11U;
 constexpr std::uint8_t REASON_UPDATE_ACTIVE = 12U;
+constexpr std::uint8_t REASON_IN_USE = 13U;
 
 constexpr std::uint8_t ACTION_REBOOT = 1U;
 constexpr std::uint8_t ACTION_REBOOT_AG32 = 2U;
@@ -47,6 +49,16 @@ constexpr std::uint8_t EVENT_CAMERA_FAULT = 4U;
 constexpr std::uint8_t EVENT_CONFIG_CHANGED = 5U;
 constexpr std::uint8_t EVENT_UPDATE_PROGRESS = 6U;
 constexpr std::uint8_t EVENT_ENCRYPTION_POLICY = 7U;
+constexpr std::uint8_t EVENT_CONNECTION_ENDING = 8U;
+
+// CONNECTION_ENDING reasons. ENDING_NONE is no reason on the wire: the end
+// goes unannounced (after DISCONNECT, or a reclaim from the same endpoint).
+constexpr std::uint8_t ENDING_NONE = 0U;
+constexpr std::uint8_t ENDING_TAKEN_OVER = 1U;
+constexpr std::uint8_t ENDING_RESTART = 2U;
+constexpr std::uint8_t ENDING_REKEY = 3U;
+constexpr std::uint8_t ENDING_IDLE = 4U;
+constexpr std::uint8_t ENDING_REPLACED = 5U;
 
 constexpr std::uint32_t CONFIRM_VALUE = 0x4D524643U; // "CFRM"
 

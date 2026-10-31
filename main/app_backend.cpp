@@ -251,7 +251,9 @@ void test_fault_task(void* kind) {
     }
 }
 
-void schedule_test_fault(std::uint8_t kind) {
+// False when the task cannot start: the PC then gets FAILED instead of an ACK
+// that announces a restart which never comes.
+bool schedule_test_fault(std::uint8_t kind) {
     ESP_LOGW(TAG, "TEST_FAULT %u in %u ms", (unsigned) kind, (unsigned) TEST_FAULT_DELAY_MS);
     if (xTaskCreate(test_fault_task,
                     "test_fault",
@@ -259,8 +261,11 @@ void schedule_test_fault(std::uint8_t kind) {
                     (void*) (std::uintptr_t) kind,
                     TEST_FAULT_PRIORITY,
                     nullptr)
-        != pdPASS)
+        != pdPASS) {
         ESP_LOGE(TAG, "TEST_FAULT: cannot start its task");
+        return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -443,8 +448,8 @@ void AppBackend::diag_action(const std::uint8_t* args, std::size_t args_bytes, c
             result = c5::CommandResult::nack(c5::REASON_DENIED, 0xFFU, "needs DEBUG_ENABLE");
         } else if (args[1] > TEST_FAULT_WATCHDOG) {
             result = c5::CommandResult::nack(c5::REASON_INVALID_PARAM, 0xFFU, "kind is 0 or 1");
-        } else {
-            schedule_test_fault(args[1]);
+        } else if (!schedule_test_fault(args[1])) {
+            result = c5::CommandResult::nack(c5::REASON_FAILED, 0xFFU, "cannot start the fault task");
         }
         return;
     }

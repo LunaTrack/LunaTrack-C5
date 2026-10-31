@@ -56,6 +56,7 @@ constexpr std::uint8_t FLAG_RESPONSE = 0x01U;
 constexpr std::uint8_t FLAG_NACK = 0x02U;
 constexpr std::uint8_t FLAG_MODE = 0x04U;
 constexpr std::uint8_t FLAG_ENCRYPT_DATA = 0x08U;
+constexpr std::uint8_t FLAG_TAKEOVER = 0x10U;
 
 constexpr std::uint8_t DATA_FLAG_ENCRYPTED = 0x01U;
 
@@ -101,6 +102,17 @@ constexpr int           RECEIVE_TIMEOUT_MS = 20;
 // good; REBOOT_AG32 (reset, HELLO, up to three attempts, profile) is the slowest
 // legitimate request and takes about 16 s with the profile pushes.
 constexpr std::uint32_t PENDING_LIMIT_MS = 30000U;
+
+// After the ACK of a restarting action the connection is held and handshakes
+// are dropped until the C5 restarts: 200 ms, or a few seconds for the baseline
+// of a waiting update. Should the restart never come (a TEST_FAULT whose task
+// could not start), the hold ends after this long.
+constexpr std::uint32_t RESTART_HOLD_LIMIT_MS = 30000U;
+
+// UPDATE_STATUS states during which no other PC may take over: waiting for
+// TCP, receiving, verifying.
+constexpr std::uint8_t UPDATE_FIRST_ACTIVE_STATE = 1U;
+constexpr std::uint8_t UPDATE_LAST_ACTIVE_STATE = 3U;
 
 constexpr std::size_t  ISSUED_NONCES = 3U;
 constexpr std::size_t  PROBE_SOURCES = 4U;
@@ -183,6 +195,7 @@ struct Connection {
     std::uint8_t  data_flags = 0U;
     std::uint8_t  session_id[fv2_crypto::ID_BYTES] = {};
     std::uint8_t  conn_key[fv2_crypto::KEY_BYTES] = {};
+    char          pc_name[MAX_NAME_BYTES + 1U] = {}; // the holder's name, which IN_USE and the logs show
 
     // Replay window: the highest accepted txid and a bitmap of txids
     // highest - 63 .. highest, bit 0 for highest itself.
@@ -266,6 +279,8 @@ struct Server {
     CachedResponse responses[CACHED_RESPONSES] {};
 
     Connection    connection {};
+    bool          restarting = false; // a restarting action was acknowledged
+    std::uint32_t restarting_since_ms = 0U;
     std::uint32_t discovery_txid = 0U;
     std::uint32_t last_discovery_ms = 0U;
     bool          discovery_due = true;
@@ -615,12 +630,30 @@ void clear_responses() {
     }
 }
 
-void end_connection_now(const char* why) {
+// EVENT CONNECTION_ENDING: reason, and the new PC's name for TAKEN_OVER.
+void send_connection_ending(std::uint8_t reason, const char* by) {
+    std::uint8_t      body[CONN_ID_BYTES + 3U + MAX_NAME_BYTES];
+    const std::size_t name_bytes = reason == ENDING_TAKEN_OVER ? strnlen(by, MAX_NAME_BYTES) : 0U;
+
+    write_le32(body, server.connection.conn_id);
+    body[4] = EVENT_CONNECTION_ENDING;
+    body[5] = reason;
+    body[6] = (std::uint8_t) name_bytes;
+    std::memcpy(body + 7, by, name_bytes);
+    if (notify(TYPE_EVENT, body, 7U + name_bytes)) server.totals->events_sent++;
+}
+
+// Ends the active connection. Unless ending is ENDING_NONE, the PC first gets
+// CONNECTION_ENDING with that reason, signed with the connection's own key;
+// by names the new PC for ENDING_TAKEN_OVER.
+void end_connection_now(const char* why, std::uint8_t ending, const char* by = "") {
     Connection& connection = server.connection;
 
     if (!connection.active) return;
 
     const std::uint32_t conn_id = connection.conn_id;
+
+    if (ending != ENDING_NONE) send_connection_ending(ending, by);
 
     // Data stops first, then the backend stops capture.
     server.forwarder->clear_destination();
@@ -635,6 +668,17 @@ void end_connection_now(const char* why) {
     server.discovery_due = true;
     server.totals->connections_ended++;
     ESP_LOGI(TAG, "connection %08" PRIx32 " ended: %s", conn_id, why);
+}
+
+// After the ACK of an action that restarts the C5: the PC learns it now, and
+// the connection with its response cache stays until the restart, so a
+// retransmission still gets its ACK and no other PC connects in between.
+void hold_for_restart() {
+    if (server.restarting) return; // a second restarting action; the PC was told already
+
+    send_connection_ending(ENDING_RESTART, "");
+    server.restarting = true;
+    server.restarting_since_ms = now_ms();
 }
 
 void cache_handshake_reply(const Datagram& request, std::uint32_t conn_id, const std::uint8_t* bytes, std::size_t length) {
@@ -713,16 +757,26 @@ void reject_handshake(const Datagram& request, std::uint8_t reason, const char* 
     ESP_LOGI(TAG, "handshake from %s:%u rejected: %s", address_text(request.from, from), (unsigned) request.from_port, text);
 }
 
-void accept_handshake(const Datagram& request, IssuedNonce& nonce, int session_index, std::uint8_t (&session_key)[32]) {
+// ending is how the previous connection, if any, learns of its end
+// (In-use and takeover in CONTROL_UDP.md).
+void accept_handshake(const Datagram& request,
+                      IssuedNonce&    nonce,
+                      int             session_index,
+                      std::uint8_t (&session_key)[32],
+                      std::uint8_t ending) {
     const std::uint8_t* const body = request.body();
     const bool                key_mode = (request.flags & FLAG_MODE) == 0U;
     std::uint8_t              c5_nonce[fv2_crypto::NONCE_BYTES];
     std::uint8_t              pc_nonce[fv2_crypto::NONCE_BYTES];
+    char                      pc_name[MAX_NAME_BYTES + 1U] = {};
 
     std::memcpy(c5_nonce, body + 8, sizeof(c5_nonce));
     std::memcpy(pc_nonce, body + 24, sizeof(pc_nonce));
+    std::memcpy(pc_name, body + HANDSHAKE_FIXED_BYTES, body[HANDSHAKE_FIXED_BYTES - 1U]);
     nonce.consumed = true;
-    end_connection_now("replaced by a new handshake");
+    end_connection_now(ending == ENDING_TAKEN_OVER ? "taken over by another PC" : "replaced by a new handshake",
+                       ending,
+                       pc_name);
 
     // Key mode issues a session; session mode makes its session the most
     // recently used. Either way the store is written, so LRU survives a reboot.
@@ -754,6 +808,7 @@ void accept_handshake(const Datagram& request, IssuedNonce& nonce, int session_i
         ESP_LOGE(TAG, "connection key derivation failed");
     fv2_crypto::wipe(session_key, sizeof(session_key));
 
+    std::memcpy(connection.pc_name, pc_name, sizeof(pc_name));
     connection.address = request.from;
     connection.port = request.from_port;
     connection.data_port = read_le16(body + 48);
@@ -811,8 +866,9 @@ void accept_handshake(const Datagram& request, IssuedNonce& nonce, int session_i
     char from[48];
 
     ESP_LOGI(TAG,
-             "connection %08" PRIx32 " from %s:%u, %s mode, data to port %u %s",
+             "connection %08" PRIx32 " from %s (%s:%u), %s mode, data to port %u %s",
              connection.conn_id,
+             connection.pc_name,
              address_text(request.from, from),
              (unsigned) request.from_port,
              key_mode ? "key" : "session",
@@ -820,7 +876,51 @@ void accept_handshake(const Datagram& request, IssuedNonce& nonce, int session_i
              encrypt ? "encrypted" : "plaintext");
 }
 
+bool update_in_progress() {
+    std::uint8_t status[MAX_RESULT_BYTES];
+
+    return server.backend->update_status(status, sizeof(status)) > 0U && status[0] >= UPDATE_FIRST_ACTIVE_STATE
+           && status[0] <= UPDATE_LAST_ACTIVE_STATE;
+}
+
+// A verified handshake while a connection is active, decided as CONTROL_UDP.md
+// "In-use and takeover" says. Returns false after rejecting it; otherwise sets
+// ending to how the active connection learns of its end.
+bool allow_while_active(const Datagram& request, IssuedNonce& nonce, int session_index, std::uint8_t& ending) {
+    const Connection& connection = server.connection;
+    const bool        key_mode = (request.flags & FLAG_MODE) == 0U;
+
+    // The same session reclaims its connection; announced only when it comes
+    // from elsewhere, so two holders of one session do not take turns.
+    if (!key_mode && std::memcmp(server.sessions[session_index].id, connection.session_id, SESSION_ID_BYTES) == 0) {
+        ending = same_endpoint(connection.address, connection.port, request.from, request.from_port) ? ENDING_NONE
+                                                                                                     : ENDING_REPLACED;
+        return true;
+    }
+
+    // The request was verified, so a reject spends its nonce as an acceptance
+    // would: a captured copy cannot win the connection once the holder leaves.
+    if (update_in_progress()) {
+        nonce.consumed = true;
+        reject_handshake(request, REASON_UPDATE_ACTIVE, "update in progress");
+        return false;
+    }
+    if ((request.flags & FLAG_TAKEOVER) == 0U) {
+        nonce.consumed = true;
+        reject_handshake(request, REASON_IN_USE, connection.pc_name);
+        return false;
+    }
+
+    ending = ENDING_TAKEN_OVER;
+    return true;
+}
+
 void handle_handshake(const Datagram& request) {
+    // Nobody connects between a restarting action's ACK and the restart.
+    if (server.restarting) {
+        server.totals->dropped++;
+        return;
+    }
     if (replay_handshake(request)) return;
 
     const std::uint8_t* const body = request.body();
@@ -887,7 +987,14 @@ void handle_handshake(const Datagram& request) {
         return;
     }
 
-    accept_handshake(request, *nonce, session_index, session_key);
+    std::uint8_t ending = ENDING_NONE;
+
+    if (server.connection.active && !allow_while_active(request, *nonce, session_index, ending)) {
+        fv2_crypto::wipe(session_key, sizeof(session_key));
+        return;
+    }
+
+    accept_handshake(request, *nonce, session_index, session_key, ending);
 }
 
 // --- Session requests ------------------------------------------------------------
@@ -1037,6 +1144,7 @@ void handle_device_action(std::uint32_t txid, const std::uint8_t* args, std::siz
     case ACTION_REBOOT:
         respond_ack(txid, PC_DEVICE_ACTION, nullptr, 0U);
         ESP_LOGI(TAG, "restarting on request");
+        hold_for_restart();
         server.backend->reboot();
         break;
 
@@ -1050,6 +1158,7 @@ void handle_device_action(std::uint32_t txid, const std::uint8_t* args, std::siz
             break;
         }
         respond_ack(txid, PC_DEVICE_ACTION, nullptr, 0U);
+        hold_for_restart();
         server.backend->enter_setup();
         break;
 
@@ -1060,6 +1169,7 @@ void handle_device_action(std::uint32_t txid, const std::uint8_t* args, std::siz
         }
         respond_ack(txid, PC_DEVICE_ACTION, nullptr, 0U);
         ESP_LOGW(TAG, "factory reset on request");
+        hold_for_restart();
         server.backend->factory_reset();
         break;
 
@@ -1079,6 +1189,7 @@ void handle_device_action(std::uint32_t txid, const std::uint8_t* args, std::siz
 
         server.backend->diag_action(args, args_bytes, outcome);
         respond_result(txid, PC_DEVICE_ACTION, outcome);
+        if (args[0] == ACTION_TEST_FAULT && outcome.kind == CommandResult::ACK) hold_for_restart();
         break;
     }
 
@@ -1189,6 +1300,14 @@ void dispatch(std::uint8_t type, std::uint32_t txid, const std::uint8_t* args, s
         handle_device_action(txid, args, args_bytes);
         break;
 
+    // Answered even while a state change is pending, whose result then has no
+    // connection to go to. A retransmission finds the connection gone and is
+    // dropped; the PC stops waiting after about 300 ms.
+    case PC_DISCONNECT:
+        respond_ack(txid, type, nullptr, 0U);
+        end_connection_now("the PC disconnected", ENDING_NONE);
+        break;
+
     default:
         respond_nack(txid, type, REASON_UNSUPPORTED, NO_DETAIL, "unknown request");
         break;
@@ -1269,6 +1388,7 @@ bool session_layout_valid(std::uint8_t type, const std::uint8_t* body, std::size
     case PC_RESTART_CAPTURE:
     case PC_DEVICE_INFO:
     case PC_UPDATE_STATUS:
+    case PC_DISCONNECT:
         return args_bytes == 0U;
 
     // The entry list is checked after the trailer and answered with
@@ -1342,7 +1462,8 @@ Kind validate(Datagram& datagram) {
 
     if (bytes[5] == 0U) return Kind::INVALID;
     if (datagram.type == TYPE_PROBE && datagram.flags == 0U) kind = Kind::PROBE;
-    else if (datagram.type == TYPE_HANDSHAKE && (datagram.flags & ~(FLAG_MODE | FLAG_ENCRYPT_DATA)) == 0U) kind = Kind::HANDSHAKE;
+    else if (datagram.type == TYPE_HANDSHAKE && (datagram.flags & ~(FLAG_MODE | FLAG_ENCRYPT_DATA | FLAG_TAKEOVER)) == 0U)
+        kind = Kind::HANDSHAKE;
     else if (is_session_type(datagram.type) && datagram.flags == 0U) kind = Kind::SESSION;
     if (kind == Kind::INVALID) return Kind::INVALID;
 
@@ -1426,7 +1547,10 @@ void handle_post(const Post& post) {
 
     case Post::END:
         // Only the connection the caller saw; a newer one stays.
-        if (connection.active && post.token == connection_generation.load()) end_connection_now(post.why);
+        // During a restart hold the PC already knows, and REKEY would only make
+        // it reconnect into handshakes that are dropped.
+        if (connection.active && post.token == connection_generation.load())
+            end_connection_now(post.why, server.restarting ? ENDING_NONE : ENDING_REKEY);
         break;
     }
 }
@@ -1554,8 +1678,18 @@ void service(std::uint32_t now) {
 
     drain_posts();
 
-    if (connection.active && server.forwarder->key_exhausted()) end_connection_now("data key exhausted");
-    if (connection.active && now - connection.last_verified_ms > LIVENESS_MS) end_connection_now("no verified packet for 5 s");
+    if (server.restarting && now - server.restarting_since_ms > RESTART_HOLD_LIMIT_MS) {
+        server.restarting = false;
+        ESP_LOGE(TAG, "the announced restart did not come; accepting handshakes again");
+    }
+
+    if (connection.active && server.forwarder->key_exhausted())
+        end_connection_now("data key exhausted", server.restarting ? ENDING_NONE : ENDING_REKEY);
+
+    // A connection held for a restart stays even when the PC, told of the
+    // restart, has stopped pinging.
+    if (connection.active && !server.restarting && now - connection.last_verified_ms > LIVENESS_MS)
+        end_connection_now("no verified packet for 5 s", ENDING_IDLE);
 
     if (connection.active && connection.pending.active && now - connection.pending.since_ms > PENDING_LIMIT_MS) {
         connection.pending.active = false;
@@ -1566,7 +1700,7 @@ void service(std::uint32_t now) {
     if (connection.active) forward_logs();
     if (connection.active) push_logs(now);
 
-    if (!connection.active && server.backend->discovery_enabled()
+    if (!connection.active && !server.restarting && server.backend->discovery_enabled()
         && (server.discovery_due || now - server.last_discovery_ms >= DISCOVERY_PERIOD_MS)) {
         server.discovery_due = false;
         server.last_discovery_ms = now;
