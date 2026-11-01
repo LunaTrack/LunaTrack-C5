@@ -26,6 +26,8 @@ Examples:
     python fv2ctl.py logs --seconds 30
     python fv2ctl.py revoke others
     python fv2ctl.py action reboot-ag32
+    python fv2ctl.py disconnect                         # frees the device at once
+    python fv2ctl.py --c5 192.168.1.50 --takeover status  # take the device over from another PC
 """
 
 import argparse
@@ -59,11 +61,13 @@ FLAG_RESPONSE = 0x01
 FLAG_NACK = 0x02
 FLAG_MODE = 0x04  # session mode
 FLAG_ENCRYPT_DATA = 0x08
-FLAGS_VALID_MASK = 0x0F
+FLAG_TAKEOVER = 0x10  # HANDSHAKE only: end another PC's connection instead of being rejected IN_USE
+FLAGS_VALID_MASK = 0x1F
 
 T_STATUS, T_CONFIGURE_CAPTURE, T_START_CAPTURE, T_STOP_CAPTURE, T_RESTART_CAPTURE = 0x02, 0x03, 0x04, 0x05, 0x06
 T_CONFIGURE_DEVICE, T_DEVICE_INFO, T_DEVICE_ACTION, T_UPDATE_BEGIN, T_UPDATE_STATUS = 0x07, 0x08, 0x09, 0x0A, 0x0B
 T_LOG_READ = 0x0C
+T_DISCONNECT = 0x0D
 T_DISCOVERY, T_HANDSHAKE, T_PING, T_PROBE = 0x20, 0x21, 0x22, 0x23
 T_ACK, T_NACK, T_EPOCH_STARTED, T_LOG, T_EVENT, T_LOG_DATA = 0x80, 0x81, 0x82, 0x83, 0x84, 0x85
 TYPE_NAMES = {
@@ -72,7 +76,7 @@ TYPE_NAMES = {
     T_DEVICE_INFO: "DEVICE_INFO", T_DEVICE_ACTION: "DEVICE_ACTION", T_UPDATE_BEGIN: "UPDATE_BEGIN",
     T_UPDATE_STATUS: "UPDATE_STATUS", T_LOG_READ: "LOG_READ", T_DISCOVERY: "DISCOVERY", T_HANDSHAKE: "HANDSHAKE", T_PING: "PING",
     T_PROBE: "PROBE", T_ACK: "ACK", T_NACK: "NACK", T_EPOCH_STARTED: "EPOCH_STARTED", T_LOG: "LOG", T_EVENT: "EVENT",
-    T_LOG_DATA: "LOG_DATA",
+    T_LOG_DATA: "LOG_DATA", T_DISCONNECT: "DISCONNECT",
 }
 LOG_PART_MORE = 0x80
 LOG_PART_INDEX = 0x7F
@@ -104,8 +108,10 @@ ACTIONS = {"reboot": A_REBOOT, "reboot-ag32": A_REBOOT_AG32, "enter-setup": A_EN
 REASONS = {
     0: "OK", 1: "BAD_PROOF", 2: "UNKNOWN_SESSION", 3: "STALE_NONCE", 4: "WRONG_DEVICE", 5: "UNSUPPORTED",
     6: "BUSY", 7: "FAILED", 8: "TIMEOUT", 9: "INVALID_STATE", 10: "INVALID_PARAM", 11: "DENIED",
-    12: "UPDATE_ACTIVE",
+    12: "UPDATE_ACTIVE", 13: "IN_USE",
 }
+# Why the C5 ends a connection (EVENT 8, CONNECTION_ENDING); only TAKEN_OVER names the other PC.
+ENDING_REASONS = {1: "TAKEN_OVER", 2: "RESTART", 3: "REKEY", 4: "IDLE", 5: "REPLACED"}
 CAPTURE_STATES = {0: "STOPPED", 1: "STARTING", 2: "RUNNING", 3: "STOPPING", 4: "FAULT"}
 PHY_MODES = {0: "11a", 1: "HT20", 2: "HT40", 3: "VHT20", 4: "HE20", 5: "11b/g", 255: "other"}
 LOG_SOURCES = {0: "C5", 1: "AG32"}
@@ -126,6 +132,8 @@ RETRANSMIT_WAITS_MS = (100, 200, 400, 800, 1600)  # five transmissions per reque
 PING_INTERVAL_S = 1.0
 PINGS_LOST_LIMIT = 3
 HANDSHAKE_TXID = 1
+# The ACK is the only answer to DISCONNECT; a retransmission after the end is dropped, so it is sent once.
+DISCONNECT_WAIT_S = 0.3
 
 # --- Parameter tables (CONFIG_PARAMS.md) ---------------------------------------------------------
 
@@ -576,9 +584,15 @@ def format_event(body):
             detail = f"UPDATE_PROGRESS {format_update_status(data)}"
         elif event == 7:
             detail = f"ENCRYPTION_POLICY {data[0]} -> {data[1]}"
+        elif event == 8:
+            reason = data[0]
+            name = read_str(data, 1)[0]
+            detail = f"CONNECTION_ENDING {ENDING_REASONS.get(reason, reason)}"
+            if reason == 1:  # TAKEN_OVER: pc_name is the PC that took the device over (not authenticated here)
+                detail += f" by {name!r}"
         else:
             detail = f"event {event} data={data.hex()}"
-    except (struct.error, IndexError):
+    except (struct.error, IndexError, Fv2Error):
         detail = f"event {event} malformed data={data.hex()}"
     return f"EVENT {detail}"
 
@@ -701,6 +715,7 @@ class Connection:
         self.pushed = PushCollector()
         self.device_hex = ""
         self.on_notify = lambda text: print(text, flush=True)
+        self.closed = False  # set once DISCONNECT is sent or the connection is known to be ending
 
     @property
     def encrypted(self):
@@ -745,6 +760,10 @@ class Connection:
                         if progress:
                             self.on_notify(progress)
                     else:
+                        if len(packet.body) > 4 and packet.body[4] == 8:
+                            # CONNECTION_ENDING: the C5 is ending this connection, so no DISCONNECT is due and the
+                            # next PING reports it.
+                            self.closed = True
                         self.on_notify(format_event(packet.body))
                 except (struct.error, Fv2Error):
                     self.on_notify(f"{TYPE_NAMES[packet.type]} malformed body {packet.body.hex()}")
@@ -790,7 +809,10 @@ class Connection:
 
     def send_ping(self):
         """PING is never retransmitted; the next one supersedes it."""
+        if self.closed:
+            raise LinkLost("the C5 ended the connection")
         if len(self.pending_pings) >= PINGS_LOST_LIMIT:
+            self.closed = True
             raise LinkLost(f"{PINGS_LOST_LIMIT} PINGs without a PONG; the C5 is offline")
         txid = self._take_txid()
         self.pending_pings[txid] = time.monotonic()
@@ -800,6 +822,29 @@ class Connection:
     def result(self, ptype, extra=b""):
         """Result bytes of the ACK for a request (after conn_id and request_type)."""
         return self.request(ptype, extra).body[5:]
+
+    def disconnect(self):
+        """DISCONNECT once, best effort: waits DISCONNECT_WAIT_S for the ACK, then the connection counts as ended."""
+        if self.closed:
+            return False
+        self.closed = True
+        txid = self._take_txid()
+        self.responses[txid] = None
+        try:
+            self._send(T_DISCONNECT, 1, txid)
+            end = time.monotonic() + DISCONNECT_WAIT_S
+            while self.responses[txid] is None and time.monotonic() < end:
+                self.poll(end - time.monotonic())
+            response = self.responses[txid]
+        except OSError:
+            response = None
+        finally:
+            self.responses.pop(txid, None)
+        return response is not None and response.type == T_ACK
+
+
+# Connections made by this run; main() disconnects them on exit so the C5 frees the device at once.
+OPEN_CONNECTIONS = []
 
 
 # --- Discovery and handshake ---------------------------------------------------------------------
@@ -868,10 +913,11 @@ def find_c5(args):
     raise Fv2Error(f"no DISCOVERY received within {args.timeout:g} s{hint}")
 
 
-def handshake(sock, discovery, mode_key, credential, session_id, data_port, pc_name, encrypt):
+def handshake(sock, discovery, mode_key, credential, session_id, data_port, pc_name, encrypt, takeover=False):
     """Sends the HANDSHAKE with retransmission; returns (response Packet, pc_nonce)."""
     pc_nonce = os.urandom(16)
-    flags = (0 if mode_key else FLAG_MODE) | (FLAG_ENCRYPT_DATA if encrypt else 0)
+    flags = ((0 if mode_key else FLAG_MODE) | (FLAG_ENCRYPT_DATA if encrypt else 0)
+             | (FLAG_TAKEOVER if takeover else 0))
     body = (discovery.device_id + discovery.c5_nonce + pc_nonce + session_id
             + struct.pack("<H", data_port) + encode_str(pc_name))
     for attempt, wait_ms in enumerate(RETRANSMIT_WAITS_MS, 1):
@@ -902,7 +948,8 @@ def connect(args, force_key=False, data_port=FALLBACK_DATA_PORT):
     stored = sessions.get(device_hex)
     key_mode = force_key or stored is None
     print(f"found {discovery.name!r} id {device_hex} at {discovery.addr[0]}:{discovery.addr[1]}"
-          f"{' (has a connection)' if discovery.active else ''}; {'key' if key_mode else 'session'} mode")
+          f"{' (has a connection)' if discovery.active else ''}; {'key' if key_mode else 'session'} mode"
+          f"{' (takeover)' if args.takeover else ''}")
 
     if key_mode:
         key = load_device_key(args)
@@ -912,10 +959,14 @@ def connect(args, force_key=False, data_port=FALLBACK_DATA_PORT):
         credential, session_id = session_key, bytes.fromhex(stored["session_id"])
 
     response, pc_nonce = handshake(sock, discovery, key_mode, credential, session_id, data_port, args.name,
-                                   args.encrypt)
+                                   args.encrypt, args.takeover)
     if response.flags & FLAG_NACK or not response.body or response.body[0] != 1:
         reason = response.body[1] if len(response.body) > 1 else 0
         text = read_str(response.body, 15)[0] if len(response.body) > 15 else ""
+        if reason == 13:
+            # The reject is unauthenticated (zero trailer), so the holder's name is shown as unverified.
+            raise HandshakeRejected(f"HANDSHAKE rejected: IN_USE, held by {text!r} (unverified); "
+                                    "rerun with --takeover to take it over")
         hint = ""
         if not key_mode and reason in (1, 2):
             hint = "; run `pair` to create a new session"
@@ -938,12 +989,15 @@ def connect(args, force_key=False, data_port=FALLBACK_DATA_PORT):
         sessions[device_hex] = {"session_id": new_session_id.hex(), "session_key": session_key.hex(),
                                 "require_encryption": require}
         save_sessions(sessions)
-    if require and not data_flags & 1:
-        raise Fv2Error("connection came up UNENCRYPTED but encryption is required "
-                       "(stored device policy or --encrypt); refusing, the C5 ends it when pings stop")
-
     conn = Connection(sock, discovery.addr, conn_id, conn_key, data_flags)
     conn.device_hex = device_hex
+    if require and not data_flags & 1:
+        # Refused connections are not returned, so main() cannot clean them up: end this one now.
+        conn.disconnect()
+        raise Fv2Error("connection came up UNENCRYPTED but encryption is required "
+                       "(stored device policy or --encrypt); refusing; sent DISCONNECT")
+
+    OPEN_CONNECTIONS.append(conn)
     print(f"connected: conn_id 0x{conn_id:08X}, data {'encrypted' if conn.encrypted else 'plaintext'}")
     return conn
 
@@ -978,6 +1032,12 @@ def cmd_ping(args):
         raise RequestTimeout("PING: no PONG")
     rtt, state, epoch = conn.last_pong
     print(f"PONG rtt {rtt * 1000:.1f} ms, capture {CAPTURE_STATES.get(state, state)}, epoch 0x{epoch:04X}")
+
+
+def cmd_disconnect(args):
+    conn = connect(args)
+    acknowledged = conn.disconnect()
+    print("DISCONNECT acknowledged" if acknowledged else "DISCONNECT sent, no ACK (the connection ends either way)")
 
 
 def cmd_info(args):
@@ -1093,6 +1153,8 @@ def cmd_action(args):
     conn = connect(args)
     conn.result(T_DEVICE_ACTION, bytes([ACTIONS[args.action]]) + extra)
     print(f"{args.action}: ACK")
+    if args.action in ("reboot", "enter-setup", "factory-reset", "test-panic", "test-watchdog"):
+        conn.closed = True  # the C5 restarts or panics now and ends the connection itself; no DISCONNECT needed
     if args.action == "factory-reset":
         # The C5 erased its sessions, so the stored one is dead.
         sessions = load_sessions()
@@ -1148,6 +1210,7 @@ def cmd_update(args):
     if not args.reboot:
         return 0
     conn.result(T_DEVICE_ACTION, bytes([A_REBOOT]))
+    conn.closed = True  # the C5 reboots now and ends the connection itself
     print("reboot: ACK; the old image records its baseline, then the new one runs its self-test")
     return follow_update(args, image_identity(image))
 
@@ -1156,10 +1219,14 @@ def follow_update(args, expected):
     """After REBOOT: reconnect and poll UPDATE_STATUS until the update is confirmed or rolled back."""
     started = time.monotonic()
     deadline = started + UPDATE_OUTCOME_TIMEOUT_S
+    args.takeover = False  # these reconnects are automatic, and an automatic connection never takes over
     time.sleep(5)  # baseline and restart
     last = None
+    conn = None
     while time.monotonic() < deadline:
         try:
+            if conn is not None:
+                conn.closed = True  # lost with a restart; a DISCONNECT at exit would only wait for nothing
             conn = connect(args)
             while time.monotonic() < deadline:
                 status = conn.result(T_UPDATE_STATUS)
@@ -1327,7 +1394,8 @@ def cmd_stream(args):
     except KeyboardInterrupt:
         pass
     finally:
-        if started:
+        # A connection the C5 already ended cannot answer, and its end stopped the capture.
+        if started and not conn.closed:
             try:
                 conn.request(T_STOP_CAPTURE)
                 print("capture stopped")
@@ -1362,6 +1430,7 @@ def build_vector_messages(inputs):
     session_id = bytes.fromhex(inputs["session_id_hex"])
     c5n1, pcn1 = bytes.fromhex(inputs["c5_nonce_1_hex"]), bytes.fromhex(inputs["pc_nonce_1_hex"])
     c5n2, pcn2 = bytes.fromhex(inputs["c5_nonce_2_hex"]), bytes.fromhex(inputs["pc_nonce_2_hex"])
+    c5n3, pcn3 = bytes.fromhex(inputs["c5_nonce_3_hex"]), bytes.fromhex(inputs["pc_nonce_3_hex"])
     conn1, conn2 = struct.pack("<I", inputs["conn_id_1"]), struct.pack("<I", inputs["conn_id_2"])
 
     session_key = derive_session_key(key, device_id, session_id)
@@ -1372,7 +1441,8 @@ def build_vector_messages(inputs):
 
     m1, m2 = (conn_key1, LABEL_MESSAGE), (conn_key2, LABEL_MESSAGE)
     port = struct.pack("<H", inputs["data_port"])
-    hs_body = lambda c5n, pcn, sid: device_id + c5n + pcn + sid + port + encode_str(inputs["pc_name"])
+    hs_body = lambda c5n, pcn, sid, name=None: (
+        device_id + c5n + pcn + sid + port + encode_str(name or inputs["pc_name"]))
     disc_body = lambda c5n: device_id + c5n + b"\x00" + encode_str(inputs["c5_name"])
     accept = lambda conn, flags: bytes([1, 0]) + session_id + conn + bytes([flags]) + encode_str("")
     configure = lambda entries: conn1 + bytes([OP_SET, len(entries)]) + b"".join(entries)
@@ -1424,6 +1494,17 @@ def build_vector_messages(inputs):
             (session_key, LABEL_HANDSHAKE)),
         "handshake_session_accept": build_packet(T_HANDSHAKE, R, 1, 1, accept(conn2, 1), m2),
         "ping_2": build_packet(T_PING, 0, 1, 2, conn2, m2),
+        "disconnect_1": build_packet(T_DISCONNECT, 0, 1, 9, conn1, m1),
+        "ack_disconnect_1": build_packet(T_ACK, R, 1, 9, conn1 + bytes([T_DISCONNECT]), m1),
+        # Connection 2 is taken over: the IN_USE reject to other-pc, then its TAKEOVER request, then the event.
+        "handshake_reject_in_use": build_packet(
+            T_HANDSHAKE, RN, 1, 1, bytes([0, 13]) + bytes(8) + bytes(4) + b"\x00" + encode_str(inputs["pc_name"]),
+            ZERO_TRAILER),
+        "handshake_takeover_request": build_packet(
+            T_HANDSHAKE, FLAG_TAKEOVER, 1, 1, hs_body(c5n3, pcn3, bytes(8), inputs["other_pc_name"]),
+            (key, LABEL_HANDSHAKE)),
+        "event_connection_ending_2": build_packet(
+            T_EVENT, 0, 1, 1, conn2 + bytes([8, 1]) + encode_str(inputs["other_pc_name"]), m2),
     }
     return messages, derived, {"key": key, "session_key": session_key, "conn_key_1": conn_key1,
                                "conn_key_2": conn_key2, "data_key_2": derive_data_key(conn_key2)}
@@ -1537,6 +1618,17 @@ def run_selftest(vectors_arg):
     wrong = decode_record(bytes(encrypted), derive_data_key(keys["conn_key_1"]), True)
     test.check("wrong data key fails the CRC", wrong.error == "crc")
 
+    # DISCONNECT, the IN_USE reject, the TAKEOVER request and CONNECTION_ENDING (CONTROL_UDP.md).
+    ending = parsed["event_connection_ending_2"]
+    ending_text = format_event(ending.body)
+    test.check("event_connection_ending_2", verify_packet(ending, keys["conn_key_2"])
+               and "CONNECTION_ENDING TAKEN_OVER" in ending_text and "other-pc" in ending_text, ending_text)
+    reject = parsed["handshake_reject_in_use"]
+    test.check("handshake_reject_in_use", reject.body[1] == 13 and read_str(reject.body, 15)[0] == "test-pc",
+               reject.body.hex())
+    test.check("handshake_takeover_request", parsed["handshake_takeover_request"].flags == FLAG_TAKEOVER,
+               f"flags 0x{parsed['handshake_takeover_request'].flags:02X}")
+
     print("selftest: " + ("FAILED" if test.failures else "all passed"))
     return 1 if test.failures else 0
 
@@ -1555,6 +1647,8 @@ def add_global_options(parser, nested):
                         help="file holding the device key (else FV2_DEVICE_KEY)")
     parser.add_argument("--encrypt", action="store_true", default=default(False),
                         help="ask for encrypted data records and refuse a plaintext connection")
+    parser.add_argument("--takeover", action="store_true", default=default(False),
+                        help="take the device over from another PC (handshake TAKEOVER flag)")
 
 
 def build_parser():
@@ -1576,6 +1670,7 @@ def build_parser():
     command("info", cmd_info, "DEVICE_INFO")
     command("status", cmd_status, "STATUS")
     command("ping", cmd_ping, "PING / PONG round trip")
+    command("disconnect", cmd_disconnect, "connect, then DISCONNECT at once (frees a device this session still holds)")
     for domain in DOMAINS:
         p = command(domain, cmd_configure, f"get/set/save/reset {domain} parameters")
         p.add_argument("op", choices=OPS)
@@ -1625,6 +1720,13 @@ def main(argv=None):
         return 1
     except KeyboardInterrupt:
         return 130
+    finally:
+        # Free the device at once rather than after the C5's 5 s timeout; a connection already ended is skipped.
+        for conn in OPEN_CONNECTIONS:
+            try:
+                conn.disconnect()
+            except BaseException:  # a second Ctrl-C must not skip the other connections
+                pass
 
 
 if __name__ == "__main__":
