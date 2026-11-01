@@ -1394,7 +1394,8 @@ def cmd_stream(args):
     except KeyboardInterrupt:
         pass
     finally:
-        if started:
+        # A connection the C5 already ended cannot answer, and its end stopped the capture.
+        if started and not conn.closed:
             try:
                 conn.request(T_STOP_CAPTURE)
                 print("capture stopped")
