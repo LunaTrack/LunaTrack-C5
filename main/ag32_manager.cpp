@@ -3,6 +3,7 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 
+#include <algorithm>
 #include <cstring>
 
 #include "bytes.hpp"
@@ -72,6 +73,12 @@ constexpr std::uint8_t GLOBAL_TARGET = 0xFFU;
 // Saved capture parameters: RAW_REG (0x30) bypasses the parameter model and
 // 0x40 and above are read-only.
 constexpr std::uint8_t FIRST_UNSAVED_PARAM = 0x30U;
+
+// The crop window: its range depends on the scale, so a SAVE keeps them together.
+constexpr std::uint8_t PARAM_ROI_SCALE = 0x13U;
+constexpr std::uint8_t PARAM_ROI_Y = 0x15U;
+constexpr std::uint8_t CAMERA_TARGETS = 3U;
+constexpr std::uint8_t STRING_TARGET = 0xFEU;
 
 // HELLO and STATUS replies: the request type, then the result.
 constexpr std::size_t HELLO_MIN_PAYLOAD_BYTES = 1U + 28U;
@@ -1241,11 +1248,7 @@ void Ag32Manager::configure(const Command& command, c5::CommandResult& result) {
 
     // The AG32 has no persistent settings; the C5 saves for it.
     if (command.body[0] == CONFIGURE_SAVE) {
-        if (command.body[1] != 0U) {
-            result = c5::CommandResult::nack(c5::REASON_INVALID_PARAM, 0xFFU, "SAVE takes no entries");
-            return;
-        }
-        this->save_profile(result);
+        this->save_profile(command.body + 2U, command.body_bytes - 2U, command.body[1], result);
         return;
     }
 
@@ -1273,11 +1276,42 @@ void Ag32Manager::configure(const Command& command, c5::CommandResult& result) {
     result = c5::CommandResult::nack(c5::REASON_FAILED, 0xFFU, "unexpected AG32 reply");
 }
 
-void Ag32Manager::save_profile(c5::CommandResult& result) {
+namespace {
+
+bool is_roi_param(std::uint8_t param) {
+    return param >= PARAM_ROI_SCALE && param <= PARAM_ROI_Y;
+}
+
+// Whether a SAVE entry names this saved value.
+bool entry_names(const std::uint8_t* named, const c5::CaptureEntry& value) {
+    if (named[1] != value.target) return false;
+
+    return named[0] == WILDCARD || named[0] == value.param || (is_roi_param(named[0]) && is_roi_param(value.param));
+}
+
+} // namespace
+
+void Ag32Manager::save_profile(const std::uint8_t* entries,
+                               std::size_t         entries_bytes,
+                               std::size_t         count,
+                               c5::CommandResult&  result) {
+    // Anything wrong with the form is refused before the AG32 is asked.
+    if (entries_bytes != count * ENTRY_BYTES) {
+        // Numeric entries have 6 bytes, so the first string entry is the offender.
+        std::size_t index = 0U;
+
+        while (index < count && entries_bytes >= (index + 1U) * ENTRY_BYTES
+               && entries[index * ENTRY_BYTES + 1U] != STRING_TARGET) {
+            index++;
+        }
+        result = c5::CommandResult::nack(c5::REASON_INVALID_PARAM, (std::uint8_t) index, "SAVE takes numeric entries");
+        return;
+    }
+
     // Reads every parameter of the global target and the three cameras and
     // keeps the ones that are settings.
     static constexpr std::uint8_t TARGETS[] = { GLOBAL_TARGET, 0U, 1U, 2U };
-    std::size_t                   count = 0U;
+    std::size_t                   values = 0U;
 
     for (const std::uint8_t target : TARGETS) {
         const std::uint8_t get[2U + ENTRY_BYTES] = { CONFIGURE_GET, 1U, WILDCARD, target, 0U, 0U, 0U, 0U };
@@ -1308,17 +1342,67 @@ void Ag32Manager::save_profile(c5::CommandResult& result) {
             const std::uint8_t* const entry = this->reply.payload + offset;
 
             if (entry[0] == 0U || entry[0] >= FIRST_UNSAVED_PARAM) continue;
-            if (count == c5::MAX_CAPTURE_ENTRIES) break;
+            if (values == c5::MAX_CAPTURE_ENTRIES) break;
 
-            this->profile[count].param = entry[0];
-            this->profile[count].target = entry[1];
-            this->profile[count].value = (std::int32_t) read_le32(entry + 2U);
-            count++;
+            this->in_effect[values].param = entry[0];
+            this->in_effect[values].target = entry[1];
+            this->in_effect[values].value = (std::int32_t) read_le32(entry + 2U);
+            values++;
         }
     }
 
-    this->store->save_capture(this->profile, count);
-    ESP_LOGI(TAG, "capture profile saved: %u entries", (unsigned) count);
+    // Every entry must name a target or one of the saved values, or nothing is
+    // saved. The first bad entry is the offender, in request order.
+    for (std::size_t index = 0U; index < count; index++) {
+        const std::uint8_t* const named = entries + index * ENTRY_BYTES;
+        const auto                end = this->in_effect + values;
+        const bool                valid = named[0] == WILDCARD
+            ? named[1] == GLOBAL_TARGET || named[1] < CAMERA_TARGETS
+            : std::any_of(this->in_effect, end, [named](const c5::CaptureEntry& value) {
+                  return value.param == named[0] && value.target == named[1];
+              });
+
+        if (!valid) {
+            result = c5::CommandResult::nack(c5::REASON_INVALID_PARAM, (std::uint8_t) index, "not a saved parameter");
+            return;
+        }
+    }
+
+    // Without entries the values in effect replace the profile. With entries
+    // they go over what is stored; a target never saved stays at the AG32's
+    // factory defaults, which it boots with.
+    std::size_t saved = 0U;
+
+    if (count == 0U) {
+        std::copy(this->in_effect, this->in_effect + values, this->profile);
+        saved = values;
+    } else {
+        saved = this->store->load_capture(this->profile);
+
+        for (std::size_t value = 0U; value < values; value++) {
+            const c5::CaptureEntry& current = this->in_effect[value];
+            bool                    named = false;
+
+            for (std::size_t index = 0U; index < count && !named; index++) {
+                named = entry_names(entries + index * ENTRY_BYTES, current);
+            }
+            if (!named) continue;
+
+            const auto end = this->profile + saved;
+            const auto stored = std::find_if(this->profile, end, [&current](const c5::CaptureEntry& entry) {
+                return entry.param == current.param && entry.target == current.target;
+            });
+
+            if (stored != end) {
+                *stored = current;
+            } else if (saved < c5::MAX_CAPTURE_ENTRIES) {
+                this->profile[saved++] = current;
+            }
+        }
+    }
+
+    this->store->save_capture(this->profile, saved);
+    ESP_LOGI(TAG, "capture profile saved: %u entries", (unsigned) saved);
 
     result = c5::CommandResult {};
     result.result[0] = CONFIGURE_SAVE;

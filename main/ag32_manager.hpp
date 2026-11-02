@@ -214,7 +214,7 @@ private:
     void restart_capture();
     bool capture_command(std::uint8_t type, std::uint16_t& epoch, std::uint8_t& reason, std::uint8_t& detail);
     void configure(const Command& command, c5::CommandResult& result);
-    void save_profile(c5::CommandResult& result);
+    void save_profile(const std::uint8_t* entries, std::size_t entries_bytes, std::size_t count, c5::CommandResult& result);
     void epoch_started(std::uint16_t epoch);
     void set_capture(std::uint8_t state, std::uint16_t epoch);
     void send_event(std::uint8_t event, const std::uint8_t* data, std::size_t bytes);
@@ -272,6 +272,9 @@ private:
     // The saved capture profile, or the profile being saved; 1 KB, kept off the
     // worker stack.
     c5::CaptureEntry profile[c5::MAX_CAPTURE_ENTRIES] = {};
+
+    // The values in effect while a SAVE merges them into the profile.
+    c5::CaptureEntry in_effect[c5::MAX_CAPTURE_ENTRIES] = {};
 };
 
 } // namespace app
