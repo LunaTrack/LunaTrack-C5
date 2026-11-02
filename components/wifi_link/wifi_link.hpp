@@ -105,6 +105,14 @@ public:
     // it was, when the driver refuses.
     bool set_band(WifiBand band);
 
+    // While paused, failed associations do not count towards the fault limit: a
+    // band on trial has its own deadline. Either way the count starts again.
+    void pause_auth_failures(bool paused);
+
+    // Called regularly: starts a connection when the station has no address and
+    // no attempt has ended for too long, since only that event reconnects.
+    void watch_connection(std::int64_t now_us);
+
     // Sets the maximum transmit power and returns the value in effect, which the
     // driver rounds.
     std::int8_t set_tx_power(std::int8_t dbm);

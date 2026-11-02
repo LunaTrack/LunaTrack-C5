@@ -83,6 +83,10 @@ constexpr NumericParam NUMERIC_PARAMS[] = {
 // ACK is on the air first.
 constexpr std::int64_t DEFERRAL_US = 200 * 1000;
 
+// How long a new WIFI_BAND has to give the station an address before the
+// previous band comes back.
+constexpr std::int64_t BAND_TRIAL_US = 30LL * 1000 * 1000;
+
 // STATUS result (hdl repo protocol/v2/CONTROL_UDP.md) and the offsets of
 // the UART STATUS result that feed it (protocol/uart/CONTROL_UART.md).
 constexpr std::size_t STATUS_RESULT_BYTES = 62U;
@@ -520,6 +524,7 @@ void AppBackend::poll() {
         change_band = true;
         band = this->band_next;
         this->band_pending = false;
+        this->band_pending_had_previous = false;
     }
     restart = this->restart_pending && now_us >= this->restart_at_us;
     setup = this->setup_pending && now_us >= this->setup_at_us;
@@ -528,12 +533,44 @@ void AppBackend::poll() {
 
     xSemaphoreGive(this->mutex);
 
+    this->wifi->watch_connection(now_us);
+
     // Outside the lock: these post to other tasks or block.
     if (send_policy && this->server->connected()) this->server->send_event(c5::EVENT_ENCRYPTION_POLICY, policy, sizeof(policy));
 
     if (change_band) {
         ESP_LOGW(TAG, "switching the station band to %u, the connection drops", (unsigned) band);
-        if (!this->wifi->set_band((c5::WifiBand) band)) ESP_LOGE(TAG, "the station band stays unchanged");
+        if (this->wifi->set_band((c5::WifiBand) band)) {
+            this->band_trial = true;
+            this->band_trial_until_us = now_us + BAND_TRIAL_US;
+            this->wifi->pause_auth_failures(true);
+        } else {
+            // The radio stays where it was, so the setting must say so too.
+            ESP_LOGE(TAG, "the station band stays unchanged");
+            xSemaphoreTake(this->mutex, portMAX_DELAY);
+            this->current.wifi_band = this->band_previous;
+            xSemaphoreGive(this->mutex);
+        }
+    } else if (this->band_trial && this->wifi->connected()) {
+        this->band_trial = false;
+        this->wifi->pause_auth_failures(false);
+    } else if (this->band_trial && now_us >= this->band_trial_until_us) {
+        xSemaphoreTake(this->mutex, portMAX_DELAY);
+        const std::uint8_t previous_band = this->band_previous;
+        this->current.wifi_band = previous_band;
+        xSemaphoreGive(this->mutex);
+
+        // A PC learns it from GET after it reconnects; the saved value is untouched.
+        ESP_LOGW(TAG, "no address on the new station band, going back to band %u", (unsigned) previous_band);
+
+        if (this->wifi->set_band((c5::WifiBand) previous_band)) {
+            this->band_trial = false;
+            this->wifi->pause_auth_failures(false);
+        } else {
+            // Without the old band the station has no way back, so keep trying.
+            ESP_LOGE(TAG, "going back failed, trying again");
+            this->band_trial_until_us = now_us + BAND_TRIAL_US;
+        }
     }
 
     if (restart) {
@@ -904,6 +941,11 @@ void AppBackend::apply(const c5::DeviceSettings& previous, c5::DeviceSettings& n
     if (next.wifi_band != previous.wifi_band) {
         this->band_pending = true;
         this->band_next = next.wifi_band;
+
+        // A second change before the first went out: the band to go back to is
+        // still the one known to work.
+        if (!this->band_pending_had_previous) this->band_previous = previous.wifi_band;
+        this->band_pending_had_previous = true;
         this->band_at_us = esp_timer_get_time() + DEFERRAL_US;
     }
 

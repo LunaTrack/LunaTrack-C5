@@ -169,6 +169,14 @@ private:
     bool             band_pending = false;
     std::uint8_t     band_next = 0U;
     std::int64_t     band_at_us = 0;
+
+    // A band change on trial. The network may not exist on the new band, and
+    // only the first connection after boot has a deadline, so the station would
+    // retry forever. Touched by poll() only, except band_previous.
+    std::uint8_t band_previous = 0U;
+    bool         band_pending_had_previous = false;
+    bool         band_trial = false;
+    std::int64_t band_trial_until_us = 0;
     bool             restart_pending = false;
     std::int64_t     restart_at_us = 0;
     bool             reboot_pending = false;
