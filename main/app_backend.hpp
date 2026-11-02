@@ -127,6 +127,7 @@ private:
     // Settings lock held.
     void configure_get(const std::uint8_t* entries, const std::uint8_t* end, std::uint8_t count, c5::CommandResult& result);
     void configure_set(const std::uint8_t* entries, const std::uint8_t* end, std::uint8_t count, c5::CommandResult& result);
+    void configure_save(const std::uint8_t* entries, const std::uint8_t* end, std::uint8_t count, c5::CommandResult& result);
     void configure_reset(const std::uint8_t* entries, const std::uint8_t* end, std::uint8_t count, c5::CommandResult& result);
     void apply(const c5::DeviceSettings& previous, c5::DeviceSettings& next);
     bool append_numeric(c5::CommandResult& result, std::uint8_t param);

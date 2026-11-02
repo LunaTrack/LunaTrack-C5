@@ -18,7 +18,8 @@ Examples:
     python fv2ctl.py status
     python fv2ctl.py capture get 0xff:0                 # every parameter of camera 0
     python fv2ctl.py capture set aec_enable:2=0 exposure_us:2=8000 gain:2=32
-    python fv2ctl.py capture save
+    python fv2ctl.py capture save                       # every capture parameter
+    python fv2ctl.py capture save 0xff:2 roi_x:1        # camera 2, and the window of camera 1
     python fv2ctl.py device set data_encryption=0 confirm
     python fv2ctl.py device set device_name=bench-c5
     python fv2ctl.py start
@@ -1094,8 +1095,6 @@ def cmd_configure(args):
     entries = [parse_entry(text, table) for text in args.entries]
     if args.op in ("get", "set") and not entries:
         raise Fv2Error(f"`{args.command} {args.op}` needs at least one entry")
-    if args.op == "save" and entries:
-        raise Fv2Error("`save` takes no entries")
     body = bytes([OPS[args.op], len(entries)]) + b"".join(entries)
     result = connect(args).result(ptype, body)
     op, decoded = decode_configure_result(result, names)
@@ -1494,6 +1493,10 @@ def build_vector_messages(inputs):
             (session_key, LABEL_HANDSHAKE)),
         "handshake_session_accept": build_packet(T_HANDSHAKE, R, 1, 1, accept(conn2, 1), m2),
         "ping_2": build_packet(T_PING, 0, 1, 2, conn2, m2),
+        "save_2": build_packet(T_CONFIGURE_CAPTURE, 0, 1, 3,
+                               conn2 + bytes([OP_SAVE, 2]) + struct.pack("<BBi", 0xFF, 2, 0)
+                               + struct.pack("<BBi", 0x14, 1, 0), m2),
+        "ack_save_2": build_packet(T_ACK, FLAG_RESPONSE, 1, 3, conn2 + bytes([T_CONFIGURE_CAPTURE, OP_SAVE, 0]), m2),
         "disconnect_1": build_packet(T_DISCONNECT, 0, 1, 9, conn1, m1),
         "ack_disconnect_1": build_packet(T_ACK, R, 1, 9, conn1 + bytes([T_DISCONNECT]), m1),
         # Connection 2 is taken over: the IN_USE reject to other-pc, then its TAKEOVER request, then the event.

@@ -643,16 +643,7 @@ void AppBackend::configure_device(const std::uint8_t* body, std::size_t body_byt
         break;
 
     case OP_SAVE:
-        if (count != 0U) {
-            result = c5::CommandResult::nack(c5::REASON_INVALID_PARAM, 0xFFU, "SAVE takes no entries");
-            break;
-        }
-        this->store->save_device(this->current);
-        ESP_LOGI(TAG, "device settings saved");
-        result = c5::CommandResult {};
-        result.result[0] = OP_SAVE;
-        result.result[1] = 0U;
-        result.result_bytes = 2U;
+        this->configure_save(entries, end, count, result);
         break;
 
     case OP_RESET:
@@ -665,6 +656,44 @@ void AppBackend::configure_device(const std::uint8_t* body, std::size_t body_byt
     }
 
     xSemaphoreGive(this->mutex);
+}
+
+void AppBackend::configure_save(const std::uint8_t* entries,
+                                const std::uint8_t* end,
+                                std::uint8_t        count,
+                                c5::CommandResult&  result) {
+    // Without entries the values in effect are saved. With entries they go over
+    // what is stored, and only once every entry is known to be valid.
+    c5::DeviceSettings  saved = count == 0U ? this->current : this->store->load_device();
+    const std::uint8_t* cursor = entries;
+    Entry               entry;
+
+    for (std::size_t index = 0U; index < count; index++) {
+        if (!next_entry(cursor, end, entry)) {
+            result = c5::CommandResult::nack(c5::REASON_INVALID_PARAM, (std::uint8_t) index, "malformed entry");
+            return;
+        }
+
+        if (entry.param == WILDCARD && entry.target == TARGET_GLOBAL) {
+            for (const NumericParam& param : NUMERIC_PARAMS) set_value(saved, param.param, get_value(this->current, param.param));
+        } else if ((entry.param == WILDCARD || entry.param == PARAM_DEVICE_NAME) && entry.is_string) {
+            std::memcpy(saved.device_name, this->current.device_name, sizeof(saved.device_name));
+        } else if (!entry.is_string && entry.target == TARGET_GLOBAL && find_param(entry.param) != nullptr) {
+            set_value(saved, entry.param, get_value(this->current, entry.param));
+        } else {
+            // CONFIRM is not a setting and has nothing to save.
+            result = c5::CommandResult::nack(c5::REASON_INVALID_PARAM, (std::uint8_t) index, "unknown parameter or target");
+            return;
+        }
+    }
+
+    this->store->save_device(saved);
+    ESP_LOGI(TAG, "device settings saved");
+
+    result = c5::CommandResult {};
+    result.result[0] = OP_SAVE;
+    result.result[1] = 0U;
+    result.result_bytes = 2U;
 }
 
 void AppBackend::configure_get(const std::uint8_t* entries,
