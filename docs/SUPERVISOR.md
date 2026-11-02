@@ -79,7 +79,7 @@ with `DEVICE_INFO`:
 | Code | Fault | Condition |
 | ---: | --- | --- |
 | 1 | Crash loop | 3 boots in a row without 60 s of healthy `RUN` |
-| 2 | Wi-Fi station failure | No address 120 s after starting with stored credentials, or 3 authentication failures in a row |
+| 2 | Wi-Fi station failure | No address 120 s after starting with stored credentials, or 3 authentication failures in a row. A `WIFI_BAND` change at runtime is not a fault: without an address within 30 s the previous band comes back |
 | 3 | AG32 unreachable | No `HELLO` after 3 resets and after programming |
 | 4 | AG32 programming failed | SWD programming failed twice |
 | 5 | Camera fault | No camera ready after 3 AG32 resets (one or two bad cameras are left out of capture, not a fault) |

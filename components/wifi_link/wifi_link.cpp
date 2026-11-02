@@ -42,8 +42,13 @@ namespace {
 constexpr char TAG[] = "wifi";
 
 std::atomic<std::uint32_t> station_address { 0U };
+std::atomic<bool>          auth_failures_paused { false };
 std::atomic<std::uint32_t> disconnects { 0U };
 std::atomic<std::uint32_t> failed_authentications { 0U };
+
+// watch_connection: the main loop's own view, so these need no atomics.
+std::uint32_t watched_disconnects = 0U;
+std::int64_t  watched_since_us = 0;
 
 // SETUP: the access point's station count, and the test connection. The test
 // result is read by the HTTP task and written by the test task and the event
@@ -61,6 +66,10 @@ esp_netif_t*               access_point_netif = nullptr;
 constexpr std::size_t   SCAN_LIMIT = 32U;
 constexpr std::uint32_t TEST_TIMEOUT_MS = 20000U;
 constexpr std::uint32_t TEST_POLL_MS = 100U;
+
+// Longer than a scan of both bands plus a failed association, each of which
+// ends in a disconnect event.
+constexpr std::int64_t SILENT_LIMIT_US = 15LL * 1000 * 1000;
 
 bool is_auth_failure(std::uint8_t reason) {
     return reason == WIFI_REASON_AUTH_FAIL || reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT
@@ -137,7 +146,8 @@ void on_wifi_event(void*, esp_event_base_t base, std::int32_t id, void* data) {
             return;
         }
 
-        if (is_auth_failure(event->reason)) failed_authentications.fetch_add(1U, std::memory_order_relaxed);
+        if (is_auth_failure(event->reason) && !auth_failures_paused.load(std::memory_order_relaxed))
+            failed_authentications.fetch_add(1U, std::memory_order_relaxed);
         ESP_LOGW(TAG, "disconnected (reason %u), reconnecting", (unsigned) event->reason);
         esp_wifi_connect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
@@ -538,11 +548,42 @@ bool WifiLink::set_band(WifiBand band) {
         return false;
     }
 
+    // The disconnect event comes later; until then connected() must not vouch
+    // for the new band with the old address.
+    const bool had_address = station_address.exchange(0U, std::memory_order_relaxed) != 0U;
+
     // The disconnect handler reconnects on the new band.
     const esp_err_t disconnect = esp_wifi_disconnect();
 
     if (disconnect != ESP_OK) ESP_LOGW(TAG, "disconnect for the band switch failed: %s", esp_err_to_name(disconnect));
+
+    // Without a connection to end, no event need follow, and the handler is all
+    // that would connect again.
+    if (!had_address) esp_wifi_connect();
     return true;
+}
+
+void WifiLink::watch_connection(std::int64_t now_us) {
+    if (setup_mode.load(std::memory_order_relaxed)) return;
+
+    const std::uint32_t seen = disconnects.load(std::memory_order_relaxed);
+
+    if (this->connected() || seen != watched_disconnects) {
+        watched_disconnects = seen;
+        watched_since_us = now_us;
+        return;
+    }
+
+    if (now_us - watched_since_us < SILENT_LIMIT_US) return;
+
+    watched_since_us = now_us;
+    ESP_LOGW(TAG, "no address and no attempt ending, connecting again");
+    esp_wifi_connect();
+}
+
+void WifiLink::pause_auth_failures(bool paused) {
+    auth_failures_paused.store(paused, std::memory_order_relaxed);
+    failed_authentications.store(0U, std::memory_order_relaxed);
 }
 
 std::int8_t WifiLink::set_tx_power(std::int8_t dbm) {
