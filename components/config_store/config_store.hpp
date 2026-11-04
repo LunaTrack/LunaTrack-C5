@@ -5,6 +5,16 @@
 
 namespace c5 {
 
+// What the radio holds across every rate of a band: 19 dBm on 2.4 GHz and 18 dBm
+// on 5 GHz. A station on both bands can land on either, so it gets the lower.
+constexpr std::int8_t TX_POWER_MIN_DBM = 2;
+constexpr std::int8_t TX_POWER_MAX_DBM = 19;
+
+// The highest WIFI_TX_POWER of a WIFI_BAND value (1 is 2.4 GHz only).
+constexpr std::int8_t tx_power_limit_dbm(std::uint8_t band) {
+    return band == 1U ? TX_POWER_MAX_DBM : 18;
+}
+
 // Device settings of the CONFIGURE_DEVICE domain (hdl repo
 // protocol/v2/CONFIG_PARAMS.md), with their factory defaults. DEVICE_NAME is
 // empty for the default, LunaTrack-XXXX from the device_id.
@@ -14,7 +24,7 @@ struct DeviceSettings {
     std::uint8_t log_level_c5 = 2U;
     std::uint8_t log_level_ag32 = 2U;
     std::uint8_t discovery_enable = 1U;
-    std::int8_t  wifi_tx_power_dbm = 20;
+    std::int8_t  wifi_tx_power_dbm = 18;
     std::uint8_t wifi_band = 0U;
     std::uint8_t status_led_brightness = 32U;
     std::uint8_t status_led_capture_off = 0U;

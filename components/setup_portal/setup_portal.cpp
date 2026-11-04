@@ -48,8 +48,6 @@ constexpr std::size_t ENCODED_FIELD_BYTES = 3U * 64U + 1U;
 constexpr std::size_t SCAN_MAX = 24U;
 
 // Transmit power the page may ask for, in dBm.
-constexpr int TX_POWER_MIN_DBM = 2;
-constexpr int TX_POWER_MAX_DBM = 20;
 
 // /api/sessions: each entry's fixed text, and a name where every byte is a
 // control character, which JSON writes as six.
@@ -666,6 +664,10 @@ esp_err_t handle_wifi_post(httpd_req_t* request) {
     portal.store->save_wifi(settings.ssid, settings.password);
 
     device.wifi_band = band;
+
+    // The saved power may be above the limit of the band chosen now.
+    device.wifi_tx_power_dbm = std::min(device.wifi_tx_power_dbm, tx_power_limit_dbm(band));
+
     portal.store->save_device(device);
 
     ESP_LOGI(TAG, "Wi-Fi settings saved (SSID %s, band %u)", settings.ssid, (unsigned) band);

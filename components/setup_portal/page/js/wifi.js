@@ -2,7 +2,6 @@
     'use strict';
 
     const TX_MIN = 2;
-    const TX_MAX = 20;
     const TEST_POLL_MS = 1000;
     const TEST_GIVE_UP_MS = 40000;
 
@@ -12,6 +11,10 @@
     const BAND_BOTH = 2;
 
     const BAND_NAMES = ['5 GHz', '2.4 GHz', 'both bands'];
+
+    // The most the radio holds on a band. Both can land on 5 GHz, so it has that limit.
+    const TX_MAX_FIVE = 18;
+    const TX_MAX_TWO = 19;
 
     // Reasons from the test that mean the network was found but refused us.
     const WRONG_PASSWORD = [2, 15, 202, 203, 204];
@@ -54,7 +57,7 @@
 <div class="row flush">
 <div class="row-text">
 <span id="wifi-tx-label">Transmit power</span>
-<p class="hint">Too low and the device can't stay connected. Most homes need the maximum.</p>
+<p class="hint">Too low and the device can't stay connected. Most homes need the maximum: 18 dBm, or 19 dBm with 2.4 GHz only.</p>
 </div>
 <div class="stepper" role="group" aria-labelledby="wifi-tx-label">
 <button type="button" id="wifi-tx-down" aria-label="Less power">−</button>
@@ -83,7 +86,7 @@
     const $ = App.$;
 
     let band = BAND_FIVE;
-    let txPower = TX_MAX;
+    let txPower = TX_MAX_FIVE;
     let prefilled = false;
     let scanned = false;
     let scanning = false;
@@ -226,14 +229,20 @@
         band = value;
 
         for (let i = 0; i <= BAND_BOTH; i++) $('wifi-band-' + i).setAttribute('aria-pressed', String(i === band));
+
+        setTx(txPower);
+    }
+
+    function txMax() {
+        return band === BAND_TWO ? TX_MAX_TWO : TX_MAX_FIVE;
     }
 
     function setTx(value) {
-        txPower = Math.min(TX_MAX, Math.max(TX_MIN, value));
+        txPower = Math.min(txMax(), Math.max(TX_MIN, value));
 
         $('wifi-tx-value').textContent = txPower + ' dBm';
         $('wifi-tx-down').disabled = txPower <= TX_MIN;
-        $('wifi-tx-up').disabled = txPower >= TX_MAX;
+        $('wifi-tx-up').disabled = txPower >= txMax();
     }
 
     function updatePlaceholder() {
