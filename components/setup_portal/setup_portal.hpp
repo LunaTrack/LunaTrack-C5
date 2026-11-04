@@ -24,6 +24,11 @@ struct SetupStatus {
     std::uint8_t bitstream[8] = {};
     std::uint8_t camera_status[3] = {}; // HELLO bits: 1 present, 2 configured, 4 faulted
     std::uint8_t camera_chip_id[3] = {};
+
+    // The last update, when it was rolled back: UPDATE_STATUS's error and detail.
+    bool         update_rolled_back = false;
+    std::uint8_t update_error = 0U;
+    std::uint8_t update_detail = 0xFFU;
 };
 
 // The application behind the setup page. Called from the HTTP server task.
@@ -48,10 +53,14 @@ protected:
 // the Wi-Fi password or the device key.
 class SetupPortal {
 public:
-    // Starts the access point (ssid, WPA2 with key), the DNS and the HTTP
-    // server. Returns false, with the cause logged, if any of them fails; the
-    // supervisor then enters FAILSAFE. key is copied.
-    bool start(ConfigStore& store, WifiLink& wifi, SetupBackend& backend, const char* ssid, const char* key);
+    // Starts the access point (the device name with a -Setup suffix, WPA2 with
+    // key), the DNS and the HTTP server. default_name stands in for a device
+    // with no stored name. Returns false, with the cause logged, if any of them
+    // fails; the supervisor then enters FAILSAFE. default_name and key are copied.
+    bool start(ConfigStore& store, WifiLink& wifi, SetupBackend& backend, const char* default_name, const char* key);
+
+    // The access point's SSID, once started.
+    const char* ssid() const;
 
     // esp_timer time in microseconds of the last moment a station was joined
     // (now while one is), or of start() if none ever joined; for the 10 min

@@ -138,7 +138,18 @@ void ConfigStore::save_wifi(const char* ssid, const char* password) {
 }
 
 bool ConfigStore::load_device_key(char (&key)[DEVICE_KEY_MAX_BYTES + 1U]) {
-    return read_string(this->handle, KEY_DEVICE_KEY, key, sizeof(key));
+    if (!read_string(this->handle, KEY_DEVICE_KEY, key, sizeof(key))) return false;
+
+    // Firmware built from a checkout with CR LF line ends saved keys with a CR
+    // in them. Nobody can type one and the access point refuses it, so it reads
+    // as no key at all, which leads to the seed or a new key.
+    for (const char* cursor = key; *cursor != '\0'; cursor++) {
+        if ((std::uint8_t) *cursor < 0x20U) {
+            key[0] = '\0';
+            return false;
+        }
+    }
+    return true;
 }
 
 void ConfigStore::save_device_key(const char* key) {

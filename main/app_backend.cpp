@@ -296,7 +296,7 @@ void default_device_name(char (&name)[DEVICE_NAME_MAX_BYTES + 1U]) {
     std::uint8_t mac[6] = {};
 
     esp_efuse_mac_get_default(mac);
-    std::snprintf(name, sizeof(name), "facial-v2-%02X%02X", (unsigned) mac[4], (unsigned) mac[5]);
+    std::snprintf(name, sizeof(name), "LunaTrack-%02X%02X", (unsigned) mac[4], (unsigned) mac[5]);
 }
 
 void AppBackend::start(c5::ConfigStore&          store,

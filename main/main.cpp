@@ -37,7 +37,7 @@
 #include "udp_forwarder.hpp"
 #include "wifi_link.hpp"
 
-// facial_v2 C5 production firmware (docs/SUPERVISOR.md). In RUN it brings up
+// LunaTrack C5 production firmware (docs/SUPERVISOR.md). In RUN it brings up
 // the AG32 (Ag32Manager), joins the Wi-Fi station, serves PC control v2
 // (hdl repo protocol/v2/CONTROL_UDP.md) through ControlServer and
 // AppBackend, and forwards every AG32 record from SPI2 to the connected PC.
@@ -363,6 +363,12 @@ public:
             std::memcpy(status.camera_status, hello.camera_status, sizeof(status.camera_status));
             std::memcpy(status.camera_chip_id, hello.camera_chip_id, sizeof(status.camera_chip_id));
         }
+
+        if (update_record.state == c5::UPDATE_RECORD_ROLLED_BACK) {
+            status.update_rolled_back = true;
+            status.update_error = update_record.reason;
+            status.update_detail = update_record.detail;
+        }
     }
 
     void restart() override {
@@ -375,7 +381,7 @@ SetupApp setup_app;
 // SETUP: the AG32 still comes up, for the page's status and its log lines,
 // but nothing listens for a PC. Never returns.
 [[noreturn]] void run_setup(std::uint8_t code, bool has_credentials, const c5::DeviceSettings& settings, const char* key) {
-    char ssid[app::DEVICE_NAME_MAX_BYTES + 1U] = {};
+    char default_name[app::DEVICE_NAME_MAX_BYTES + 1U] = {};
 
     ESP_LOGW(TAG, "SETUP mode, fault code %u", (unsigned) code);
     c5::log_ring::end_boot_phase(BOOT_LOG_TAIL_MS);
@@ -390,12 +396,12 @@ SetupApp setup_app;
         failsafe(code != 0U ? code : BLINK_SETUP_FAILED);
     }
 
-    app::default_device_name(ssid);
+    app::default_device_name(default_name);
     setup_app.code = code;
     setup_app.times_out = transient(code) && has_credentials;
-    if (!portal.start(store, wifi, setup_app, ssid, key)) failsafe(code != 0U ? code : BLINK_SETUP_FAILED);
+    if (!portal.start(store, wifi, setup_app, default_name, key)) failsafe(code != 0U ? code : BLINK_SETUP_FAILED);
 
-    ESP_LOGI(TAG, "setup access point %s is up, page at %s or http://%s/", ssid, c5::SETUP_URL, c5::SETUP_ADDRESS);
+    ESP_LOGI(TAG, "setup access point %s is up, page at %s or http://%s/", portal.ssid(), c5::SETUP_URL, c5::SETUP_ADDRESS);
 
     TickType_t    last_wake = xTaskGetTickCount();
     std::uint32_t tick = 0U;
@@ -723,7 +729,7 @@ extern "C" void app_main() {
     std::uint32_t flash_bytes = 0U;
 
     ESP_LOGI(TAG,
-             "facial_v2 C5 %s, reset reason %d, boot %u without a healthy run",
+             "LunaTrack C5 %s, reset reason %d, boot %u without a healthy run",
              app::firmware_identity(),
              (int) reset_reason,
              (unsigned) boots);

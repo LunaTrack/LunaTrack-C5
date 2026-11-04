@@ -24,4 +24,4 @@ include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 # Build only main and what it requires, not every component found.
 idf_build_set_property(MINIMAL_BUILD ON)
 
-project(facial_v2)
+project(lunatrack)

@@ -46,6 +46,16 @@ constexpr std::size_t FIRMWARE_CHUNK_BYTES = 4096U;
 constexpr std::size_t ENCODED_FIELD_BYTES = 3U * 64U + 1U;
 
 constexpr std::size_t SCAN_MAX = 24U;
+
+// Transmit power the page may ask for, in dBm.
+constexpr int TX_POWER_MIN_DBM = 2;
+constexpr int TX_POWER_MAX_DBM = 20;
+
+// /api/sessions: each entry's fixed text, and a name where every byte is a
+// control character, which JSON writes as six.
+constexpr char SSID_SUFFIX[] = "-Setup";
+
+constexpr std::size_t SESSIONS_JSON_BYTES = 16U + MAX_SESSIONS * (48U + 6U * PC_NAME_BYTES);
 constexpr std::size_t LOG_LINES_MAX = 32U;
 
 // /logs.txt: the HTTP chunk, the longest rendered line (a 512-byte text and
@@ -65,6 +75,7 @@ struct Portal {
     WifiLink*     wifi = nullptr;
     SetupBackend* backend = nullptr;
 
+    char default_name[sizeof DeviceSettings::device_name] = {};
     char ssid[WIFI_SSID_MAX_BYTES + 1U] = {};
     char key[DEVICE_KEY_MAX_BYTES + 1U] = {};
 
@@ -360,6 +371,29 @@ bool read_band(const char* body, std::uint8_t& band) {
     return true;
 }
 
+// Reads the optional tx_power field into dbm, which keeps its value when the
+// field is absent. Returns false when the field is not a power the device takes.
+bool read_tx_power(const char* body, std::int8_t& dbm) {
+    char        value[4];
+    std::size_t length = 0U;
+    const Field field = get_field(body, "tx_power", value, sizeof value, length);
+
+    if (field == Field::ABSENT) return true;
+    if (field != Field::OK || length == 0U || length > 2U) return false;
+
+    int parsed = 0;
+
+    for (std::size_t index = 0U; index < length; index++) {
+        if (value[index] < '0' || value[index] > '9') return false;
+        parsed = parsed * 10 + (value[index] - '0');
+    }
+
+    if (parsed < TX_POWER_MIN_DBM || parsed > TX_POWER_MAX_DBM) return false;
+
+    dbm = (std::int8_t) parsed;
+    return true;
+}
+
 const char* auth_name(std::uint8_t auth) {
     switch ((wifi_auth_mode_t) auth) {
     case WIFI_AUTH_OPEN:
@@ -396,10 +430,20 @@ const char* test_state_name(TestState state) {
     }
 }
 
-// The device name in effect: the stored one, or the access point's SSID, which
-// follows the same facial-v2-XXXX rule as the default.
+// The device name in effect: the stored one, or the default.
 const char* effective_name(const DeviceSettings& device) {
-    return device.device_name[0] != '\0' ? device.device_name : portal.ssid;
+    return device.device_name[0] != '\0' ? device.device_name : portal.default_name;
+}
+
+// An SSID holds 32 bytes, so a long name gives way to the suffix. A name from
+// the PC can be UTF-8, and the cut must not land inside a character.
+void setup_ssid(const char* name, char (&ssid)[WIFI_SSID_MAX_BYTES + 1U]) {
+    std::size_t length = strnlen(name, WIFI_SSID_MAX_BYTES - (sizeof SSID_SUFFIX - 1U));
+
+    while (length > 0U && ((std::uint8_t) name[length] & 0xC0U) == 0x80U) length--;
+
+    std::memcpy(ssid, name, length);
+    std::memcpy(ssid + length, SSID_SUFFIX, sizeof SSID_SUFFIX);
 }
 
 // iOS opens its portal sheet only for a redirect with a body; an empty one
@@ -413,7 +457,7 @@ esp_err_t send_redirect(httpd_req_t* request) {
 
     char body[96];
 
-    std::snprintf(body, sizeof body, "<!DOCTYPE html><a href=\"%s\">Luna Tracker setup</a>", SETUP_URL);
+    std::snprintf(body, sizeof body, "<!DOCTYPE html><a href=\"%s\">LunaTrack setup</a>", SETUP_URL);
 
     begin_response(request, "302 Found", "text/html");
     httpd_resp_set_hdr(request, "Location", SETUP_URL);
@@ -514,12 +558,29 @@ esp_err_t handle_status(httpd_req_t* request) {
     json.append_string(effective_name(device));
     json.append_raw(",\"ap_ssid\":");
     json.append_string(portal.ssid);
+
+    // A new name reaches the access point at the next restart.
+    char next_ssid[WIFI_SSID_MAX_BYTES + 1U];
+
+    setup_ssid(effective_name(device), next_ssid);
+    json.append_raw(",\"ap_ssid_next\":");
+    json.append_string(next_ssid);
     json.append_raw(",\"wifi\":{\"stored\":");
     json.append_bool(stored);
     json.append_raw(",\"ssid\":");
     json.append_string(ssid);
     json.append_raw(",\"band\":");
     json.append_uint(device.wifi_band);
+    json.append_raw(",\"tx_power\":");
+    json.append_int(device.wifi_tx_power_dbm);
+    json.append_raw("},\"update\":{\"trial\":");
+    json.append_bool(!UpdateWriter::running_confirmed());
+    json.append_raw(",\"rolled_back\":");
+    json.append_bool(status.update_rolled_back);
+    json.append_raw(",\"error\":");
+    json.append_uint(status.update_error);
+    json.append_raw(",\"detail\":");
+    json.append_uint(status.update_detail);
     json.append_raw("},\"stations\":");
     json.append_uint(portal.wifi->access_point_stations());
     json.append_raw(",\"logs\":{\"boot\":");
@@ -598,9 +659,11 @@ esp_err_t handle_wifi_post(httpd_req_t* request) {
 
     if (!read_band(body, band)) return send_bad_request(request, "invalid band");
 
-    portal.store->save_wifi(settings.ssid, settings.password);
-
     DeviceSettings device = portal.store->load_device();
+
+    if (!read_tx_power(body, device.wifi_tx_power_dbm)) return send_bad_request(request, "invalid transmit power");
+
+    portal.store->save_wifi(settings.ssid, settings.password);
 
     device.wifi_band = band;
     portal.store->save_device(device);
@@ -625,8 +688,12 @@ esp_err_t handle_wifi_test_post(httpd_req_t* request) {
 
     if (problem != nullptr) return send_bad_request(request, problem);
 
-    // The test always allows both bands; the band setting applies in RUN.
+    // The test always allows both bands; the band setting applies in RUN. The
+    // page warns when the test connects on a band that setting excludes.
     settings.band = WifiBand::BOTH;
+    settings.tx_power_dbm = portal.store->load_device().wifi_tx_power_dbm;
+
+    if (!read_tx_power(body, settings.tx_power_dbm)) return send_bad_request(request, "invalid transmit power");
 
     if (!portal.wifi->begin_test(settings)) return send_error(request, "409 Conflict", "a test is running");
 
@@ -736,6 +803,107 @@ esp_err_t handle_key_post(httpd_req_t* request) {
     ESP_LOGI(TAG, "device key regenerated, every session revoked");
 
     return send_key(request, key);
+}
+
+esp_err_t handle_sessions_get(httpd_req_t* request) {
+    StoredSession     sessions[MAX_SESSIONS];
+    const std::size_t count = portal.store->load_sessions(sessions);
+
+    // The store keeps them in no order; a larger use is a later handshake. An
+    // insertion sort, since std::sort here fails GCC's array bounds check.
+    for (std::size_t index = 1U; index < count; index++) {
+        const StoredSession session = sessions[index];
+        std::size_t         slot = index;
+
+        for (; slot > 0U && sessions[slot - 1U].use < session.use; slot--) sessions[slot] = sessions[slot - 1U];
+        sessions[slot] = session;
+    }
+
+    char buffer[SESSIONS_JSON_BYTES];
+    Json json(buffer, sizeof buffer);
+
+    json.append_raw("{\"sessions\":[");
+
+    for (std::size_t index = 0U; index < count; index++) {
+        if (index > 0U) json.append_raw(",");
+
+        json.append_raw("{\"id\":\"");
+
+        for (const std::uint8_t byte : sessions[index].id) {
+            char hex[3];
+
+            std::snprintf(hex, sizeof hex, "%02x", (unsigned) byte);
+            json.append_raw(hex, 2U);
+        }
+
+        json.append_raw("\",\"pc_name\":");
+        json.append_string(sessions[index].pc_name);
+        json.append_raw("}");
+    }
+
+    json.append_raw("]}");
+
+    return send_json(request, nullptr, json);
+}
+
+esp_err_t handle_sessions_remove_post(httpd_req_t* request) {
+    char body[BODY_MAX_BYTES + 1U];
+
+    if (!read_body(request, body)) return ESP_OK;
+
+    char        all[4];
+    std::size_t length = 0U;
+
+    if (get_field(body, "all", all, sizeof all, length) == Field::OK && std::strcmp(all, "1") == 0) {
+        portal.store->save_sessions(nullptr, 0U);
+        ESP_LOGI(TAG, "every session removed");
+        return send_ok(request);
+    }
+
+    char text[2U * SESSION_ID_BYTES + 1U];
+
+    if (get_field(body, "id", text, sizeof text, length) != Field::OK || length != 2U * SESSION_ID_BYTES) {
+        return send_bad_request(request, "invalid id");
+    }
+
+    std::uint8_t id[SESSION_ID_BYTES];
+
+    for (std::size_t index = 0U; index < SESSION_ID_BYTES; index++) {
+        const int high = hex_value(text[2U * index]);
+        const int low = hex_value(text[2U * index + 1U]);
+
+        if (high < 0 || low < 0) return send_bad_request(request, "invalid id");
+
+        id[index] = (std::uint8_t) ((high << 4) | low);
+    }
+
+    StoredSession     sessions[MAX_SESSIONS];
+    const std::size_t count = portal.store->load_sessions(sessions);
+    std::size_t       kept = 0U;
+
+    for (std::size_t index = 0U; index < count; index++) {
+        if (std::memcmp(sessions[index].id, id, SESSION_ID_BYTES) != 0) sessions[kept++] = sessions[index];
+    }
+
+    // An unknown id is not an error, and needs no flash write.
+    if (kept != count) {
+        portal.store->save_sessions(sessions, kept);
+        ESP_LOGI(TAG, "session removed, %u left", (unsigned) kept);
+    }
+
+    return send_ok(request);
+}
+
+esp_err_t handle_capture_reset_post(httpd_req_t* request) {
+    char body[BODY_MAX_BYTES + 1U];
+
+    if (!read_body(request, body)) return ESP_OK;
+    if (!is_confirmed(body, "reset")) return send_bad_request(request, "confirmation required");
+
+    portal.store->erase_capture();
+    ESP_LOGI(TAG, "saved capture settings erased");
+
+    return send_ok(request);
 }
 
 esp_err_t handle_logs_get(httpd_req_t* request) {
@@ -1072,7 +1240,7 @@ esp_err_t handle_logs_text_get(httpd_req_t* request) {
 
     std::snprintf(disposition,
                   sizeof disposition,
-                  "attachment; filename=\"facial-v2-logs-%u.txt\"",
+                  "attachment; filename=\"lunatrack-logs-%u.txt\"",
                   (unsigned) diag_log::boot_number());
     begin_response(request, nullptr, "text/plain; charset=utf-8");
     httpd_resp_set_hdr(request, "Content-Disposition", disposition);
@@ -1085,7 +1253,7 @@ esp_err_t handle_logs_text_get(httpd_req_t* request) {
 
     sender.length += (std::size_t) std::snprintf(line,
                                                  160U,
-                                                 "facial_v2 diagnostic logs, %s, boot #%u, uptime %u s\n",
+                                                 "LunaTrack diagnostic logs, %s, boot #%u, uptime %u s\n",
                                                  portal.ssid,
                                                  (unsigned) diag_log::boot_number(),
                                                  (unsigned) (esp_timer_get_time() / 1000000));
@@ -1169,6 +1337,9 @@ const httpd_uri_t ROUTES[] = {
     { "/api/device", HTTP_POST, handle_device_post, nullptr },
     { "/api/key", HTTP_GET, handle_key_get, nullptr },
     { "/api/key", HTTP_POST, handle_key_post, nullptr },
+    { "/api/sessions", HTTP_GET, handle_sessions_get, nullptr },
+    { "/api/sessions/remove", HTTP_POST, handle_sessions_remove_post, nullptr },
+    { "/api/capture/reset", HTTP_POST, handle_capture_reset_post, nullptr },
     { "/api/logs", HTTP_GET, handle_logs_get, nullptr },
     { "/logs.txt", HTTP_GET, handle_logs_text_get, nullptr },
     { "/api/logs/record", HTTP_POST, handle_logs_record_post, nullptr },
@@ -1180,17 +1351,18 @@ const httpd_uri_t ROUTES[] = {
 
 } // namespace
 
-bool SetupPortal::start(ConfigStore& store, WifiLink& wifi, SetupBackend& backend, const char* ssid, const char* key) {
+bool SetupPortal::start(ConfigStore& store, WifiLink& wifi, SetupBackend& backend, const char* default_name, const char* key) {
     portal.store = &store;
     portal.wifi = &wifi;
     portal.backend = &backend;
 
-    std::strncpy(portal.ssid, ssid, sizeof portal.ssid - 1U);
+    std::strncpy(portal.default_name, default_name, sizeof portal.default_name - 1U);
     std::strncpy(portal.key, key, sizeof portal.key - 1U);
+    setup_ssid(effective_name(store.load_device()), portal.ssid);
 
     portal.last_station_us.store(esp_timer_get_time());
 
-    const int started = wifi.start_access_point(ssid, key);
+    const int started = wifi.start_access_point(portal.ssid, key);
 
     if (started != 0) {
         ESP_LOGE(TAG, "access point failed: %d", started);
@@ -1205,7 +1377,7 @@ bool SetupPortal::start(ConfigStore& store, WifiLink& wifi, SetupBackend& backen
 
     if (mdns_started == ESP_OK) {
         mdns_hostname_set(SETUP_MDNS_NAME);
-        mdns_instance_name_set("Luna Tracker setup");
+        mdns_instance_name_set("LunaTrack setup");
         mdns_service_add(nullptr, "_http", "_tcp", 80U, nullptr, 0U);
     } else {
         ESP_LOGW(TAG, "mDNS failed: %s", esp_err_to_name(mdns_started));
@@ -1245,6 +1417,10 @@ bool SetupPortal::start(ConfigStore& store, WifiLink& wifi, SetupBackend& backen
 
 // Main polls this every 100 ms, which keeps the stored time current without a
 // timer of its own.
+const char* SetupPortal::ssid() const {
+    return portal.ssid;
+}
+
 std::int64_t SetupPortal::last_station_us() const {
     if (portal.wifi != nullptr && portal.wifi->access_point_stations() > 0U) {
         portal.last_station_us.store(esp_timer_get_time());
