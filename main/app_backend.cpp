@@ -9,6 +9,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -72,7 +73,7 @@ constexpr NumericParam NUMERIC_PARAMS[] = {
     { PARAM_LOG_LEVEL_C5, 0, 3 },
     { PARAM_LOG_LEVEL_AG32, 0, 3 },
     { PARAM_DISCOVERY_ENABLE, 0, 1 },
-    { PARAM_WIFI_TX_POWER, 2, 20 },
+    { PARAM_WIFI_TX_POWER, c5::TX_POWER_MIN_DBM, c5::TX_POWER_MAX_DBM },
     { PARAM_WIFI_BAND, 0, 2 },
     { PARAM_STATUS_LED_BRIGHTNESS, 0, 255 },
     { PARAM_STATUS_LED_CAPTURE_OFF, 0, 1 },
@@ -544,12 +545,14 @@ void AppBackend::poll() {
             this->band_trial = true;
             this->band_trial_until_us = now_us + BAND_TRIAL_US;
             this->wifi->pause_auth_failures(true);
+            this->restore_tx_power();
         } else {
             // The radio stays where it was, so the setting must say so too.
             ESP_LOGE(TAG, "the station band stays unchanged");
             xSemaphoreTake(this->mutex, portMAX_DELAY);
             this->current.wifi_band = this->band_previous;
             xSemaphoreGive(this->mutex);
+            this->restore_tx_power();
         }
     } else if (this->band_trial && this->wifi->connected()) {
         this->band_trial = false;
@@ -566,6 +569,7 @@ void AppBackend::poll() {
         if (this->wifi->set_band((c5::WifiBand) previous_band)) {
             this->band_trial = false;
             this->wifi->pause_auth_failures(false);
+            this->restore_tx_power();
         } else {
             // Without the old band the station has no way back, so keep trying.
             ESP_LOGE(TAG, "going back failed, trying again");
@@ -932,10 +936,16 @@ void AppBackend::apply(const c5::DeviceSettings& previous, c5::DeviceSettings& n
 
     if (next.log_level_ag32 != previous.log_level_ag32) this->manager->set_log_level(next.log_level_ag32);
 
+    next.wifi_tx_power_dbm = std::min(next.wifi_tx_power_dbm, c5::tx_power_limit_dbm(next.wifi_band));
+
     // The driver rounds; the setting keeps the value in effect, so GET and the
-    // reply show it.
-    if (next.wifi_tx_power_dbm != previous.wifi_tx_power_dbm)
-        next.wifi_tx_power_dbm = this->wifi->set_tx_power(next.wifi_tx_power_dbm);
+    // reply show it. With a band change the radio is still on the old band,
+    // whose answer says nothing about the new one, and restore_tx_power follows.
+    if (next.wifi_tx_power_dbm != previous.wifi_tx_power_dbm) {
+        const std::int8_t in_effect = this->wifi->set_tx_power(next.wifi_tx_power_dbm);
+
+        if (next.wifi_band == previous.wifi_band) next.wifi_tx_power_dbm = in_effect;
+    }
 
     // The reconnect would drop the reply, so it follows it.
     if (next.wifi_band != previous.wifi_band) {
@@ -998,6 +1008,15 @@ bool AppBackend::append_name(c5::CommandResult& result) {
 }
 
 // Settings lock held (or before the server starts).
+void AppBackend::restore_tx_power() {
+    xSemaphoreTake(this->mutex, portMAX_DELAY);
+    this->current.wifi_tx_power_dbm = std::min(this->current.wifi_tx_power_dbm, c5::tx_power_limit_dbm(this->current.wifi_band));
+    const std::int8_t power = this->current.wifi_tx_power_dbm;
+    xSemaphoreGive(this->mutex);
+
+    this->wifi->set_tx_power(power);
+}
+
 void AppBackend::publish() {
     this->encryption_now.store(this->current.data_encryption);
     this->discovery_now.store(this->current.discovery_enable);

@@ -162,6 +162,11 @@ DeviceSettings ConfigStore::load_device() {
     if (!read_blob(this->handle, KEY_DEVICE, &stored, sizeof(stored)) || stored.layout != DEVICE_LAYOUT) return DeviceSettings {};
 
     stored.value.device_name[sizeof(stored.value.device_name) - 1U] = '\0';
+
+    // Older firmware could save more than the band's limit.
+    if (stored.value.wifi_tx_power_dbm > tx_power_limit_dbm(stored.value.wifi_band))
+        stored.value.wifi_tx_power_dbm = tx_power_limit_dbm(stored.value.wifi_band);
+
     return stored.value;
 }
 

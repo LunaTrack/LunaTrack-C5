@@ -131,6 +131,10 @@ private:
     void apply(const c5::DeviceSettings& previous, c5::DeviceSettings& next);
     bool append_numeric(c5::CommandResult& result, std::uint8_t param);
     bool append_name(c5::CommandResult& result);
+    // Sets the power again once the radio has moved to another band, lowered to
+    // that band's limit.
+    void restore_tx_power();
+
     void publish();
 
     c5::ConfigStore*   store = nullptr;

@@ -28,7 +28,7 @@ struct WifiSettings {
     char        ssid[33] = {};
     char        password[65] = {};
     WifiBand    band = WifiBand::FIVE_GHZ;
-    std::int8_t tx_power_dbm = 20;
+    std::int8_t tx_power_dbm = 18;
 };
 
 // The link as STATUS reports it. phy uses the STATUS codes: 0 11a, 1 HT20,

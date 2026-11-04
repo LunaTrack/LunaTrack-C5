@@ -116,7 +116,7 @@ function initialState() {
         sessions: [...SESSION_SETS.three],
         key: FIRST_KEY,
         name: DEFAULT_NAME,
-        wifi: { stored: true, ssid: 'Home Wi-Fi', band: 0, tx_power: 20 },
+        wifi: { stored: true, ssid: 'Home Wi-Fi', band: 0, tx_power: 18 },
         logFlags: 0,
         testing: null,
         started: Date.now(),
@@ -356,7 +356,7 @@ async function handleApi(request, response, url) {
             if ((await readForm(request)).get('confirm') !== 'reset') return sendError(response, 400, 'confirm missing');
             state.scenario = 'first-run';
             state.sessions = [];
-            state.wifi = { stored: false, ssid: '', band: 0, tx_power: 20 };
+            state.wifi = { stored: false, ssid: '', band: 0, tx_power: 18 };
             return sendJson(response, 200, { ok: true });
 
         default:

@@ -156,7 +156,7 @@ parser on the device), at most 512 bytes; a larger or malformed body gets
 | `GET /` | | The page, `text/html`, `Content-Encoding: gzip`, when the `Host` is `lunatrack.local` or `192.168.4.1` (any port) or absent; otherwise the redirect below |
 | `GET /api/status` | | See below |
 | `GET /api/scan` | | `{"networks":[{"ssid","rssi","channel","band":"2.4"\|"5","auth":"open"\|"wep"\|"wpa"\|"wpa2"\|"wpa3"\|"other"}]}`, at most 24, strongest first; blocks for the scan |
-| `POST /api/wifi` | `ssid`, `password`, `band` (0 5 GHz, 1 2.4 GHz, 2 both), `keep_password` (1: keep the stored password, allowed only when `ssid` equals the stored SSID), optional `tx_power` (2 to 20 dBm; absent keeps the saved power) | `{"ok":true}`, then the C5 saves and restarts into `BOOT` |
+| `POST /api/wifi` | `ssid`, `password`, `band` (0 5 GHz, 1 2.4 GHz, 2 both), `keep_password` (1: keep the stored password, allowed only when `ssid` equals the stored SSID), optional `tx_power` (2 to 19 dBm; absent keeps the saved power; either way lowered to the limit of `band`, 18 dBm unless `band` is 2.4 GHz) | `{"ok":true}`, then the C5 saves and restarts into `BOOT` |
 | `POST /api/wifi/test` | `ssid`, `password`, `keep_password` as above, optional `tx_power` (absent uses the saved power). The test allows both bands, and the radio goes back to its previous power when it ends | `{"ok":true}`, or `409` while a test runs |
 | `GET /api/wifi/test` | | `{"state":"idle"\|"running"\|"connected"\|"failed","reason":N,"address":"a.b.c.d","channel":N}` |
 | `POST /api/device` | `name` (1–32 bytes, printable ASCII; empty restores the default) | `{"ok":true,"name":"..."}` |
@@ -187,7 +187,7 @@ parser on the device), at most 512 bytes; a larger or malformed body gets
   "device_name": "LunaTrack-1A2B",
   "ap_ssid": "LunaTrack-1A2B-Setup",
   "ap_ssid_next": "LunaTrack-1A2B-Setup",
-  "wifi": { "stored": true, "ssid": "home", "band": 0, "tx_power": 20 },
+  "wifi": { "stored": true, "ssid": "home", "band": 0, "tx_power": 18 },
   "update": { "trial": false, "rolled_back": true, "error": 11, "detail": 1 },
   "stations": 1
 }

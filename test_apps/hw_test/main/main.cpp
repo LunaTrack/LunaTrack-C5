@@ -95,7 +95,7 @@ extern "C" void app_main() {
                 (unsigned) hw_test::crc32_final(hw_test::crc32_update(hw_test::CRC32_INITIAL, check, sizeof(check))));
 
     // The hw-test has no NVS provisioning: the credentials come from the
-    // development seed, on 5 GHz at 20 dBm (the WifiSettings defaults).
+    // development seed, on 5 GHz at 18 dBm (the WifiSettings defaults).
     c5::WifiSettings settings;
 
     if (!c5::dev_seed_wifi(settings)) {
