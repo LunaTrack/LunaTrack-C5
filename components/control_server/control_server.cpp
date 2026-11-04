@@ -68,6 +68,12 @@ constexpr std::uint8_t REASON_WRONG_DEVICE = 4U;
 constexpr std::uint8_t NO_DETAIL = 0xFFU;
 constexpr std::size_t  MAX_REASON_TEXT_BYTES = 48U;
 constexpr std::size_t  MAX_NAME_BYTES = 32U;
+static_assert(MAX_NAME_BYTES == PC_NAME_BYTES);
+
+// LIST_SESSIONS result: total and count, then entries of session_id, idle_s,
+// current and the length of pc_name, each followed by the name.
+constexpr std::size_t  SESSION_PAGE_HEADER_BYTES = 2U;
+constexpr std::size_t  SESSION_ENTRY_FIXED_BYTES = 14U;
 
 // HANDSHAKE request body: device_id, c5_nonce, pc_nonce, session_id, data_port, pc_name.
 constexpr std::size_t HANDSHAKE_FIXED_BYTES = 8U + 16U + 16U + 8U + 2U + 1U;
@@ -792,6 +798,10 @@ void accept_handshake(const Datagram& request,
     } else {
         mark_used((std::size_t) session_index);
     }
+
+    // The list shows the name of the last handshake, so one without a name
+    // clears the name before it.
+    std::memcpy(server.sessions[session_index].pc_name, pc_name, sizeof(pc_name));
     persist_sessions();
 
     Connection& connection = server.connection;
@@ -1088,21 +1098,32 @@ void submit(std::uint32_t txid, std::uint8_t type, const std::uint8_t* body, std
     }
 }
 
-void list_sessions(std::uint32_t txid) {
-    std::uint8_t        result[1U + MAX_SESSIONS * 13U];
-    std::size_t         length = 1U;
+// One page of the stored sessions: as many whole entries from first as fit a
+// result. The PC asks again from first + count until it has them all.
+void list_sessions(std::uint32_t txid, std::size_t first) {
+    std::uint8_t        result[MAX_RESULT_BYTES];
+    std::size_t         length = SESSION_PAGE_HEADER_BYTES;
+    std::size_t         count = 0U;
     const std::uint32_t now = now_ms();
 
-    result[0] = (std::uint8_t) server.session_count;
-    for (std::size_t index = 0U; index < server.session_count; index++) {
+    for (std::size_t index = first; index < server.session_count; index++) {
+        const StoredSession& session = server.sessions[index];
+        const std::size_t    name_bytes = strnlen(session.pc_name, MAX_NAME_BYTES);
+
+        if (length + SESSION_ENTRY_FIXED_BYTES + name_bytes > MAX_RESULT_BYTES) break;
+
         const std::uint32_t idle_s = server.session_used[index] ? (now - server.session_used_ms[index]) / 1000U : IDLE_UNKNOWN;
 
-        std::memcpy(result + length, server.sessions[index].id, SESSION_ID_BYTES);
+        std::memcpy(result + length, session.id, SESSION_ID_BYTES);
         write_le32(result + length + 8U, idle_s);
-        result[length + 12U]
-            = std::memcmp(server.sessions[index].id, server.connection.session_id, SESSION_ID_BYTES) == 0 ? 1U : 0U;
-        length += 13U;
+        result[length + 12U] = std::memcmp(session.id, server.connection.session_id, SESSION_ID_BYTES) == 0 ? 1U : 0U;
+        result[length + 13U] = (std::uint8_t) name_bytes;
+        std::memcpy(result + length + SESSION_ENTRY_FIXED_BYTES, session.pc_name, name_bytes);
+        length += SESSION_ENTRY_FIXED_BYTES + name_bytes;
+        count++;
     }
+    result[0] = (std::uint8_t) server.session_count;
+    result[1] = (std::uint8_t) count;
     respond_ack(txid, PC_DEVICE_ACTION, result, length);
 }
 
@@ -1174,7 +1195,7 @@ void handle_device_action(std::uint32_t txid, const std::uint8_t* args, std::siz
         break;
 
     case ACTION_LIST_SESSIONS:
-        list_sessions(txid);
+        list_sessions(txid, args[1]);
         break;
 
     case ACTION_REVOKE_SESSION:
@@ -1403,8 +1424,9 @@ bool session_layout_valid(std::uint8_t type, const std::uint8_t* body, std::size
         case ACTION_REBOOT:
         case ACTION_REBOOT_AG32:
         case ACTION_ENTER_SETUP:
-        case ACTION_LIST_SESSIONS:
             return args_bytes == 1U;
+        case ACTION_LIST_SESSIONS:
+            return args_bytes == 1U + 1U;
         case ACTION_FACTORY_RESET:
             return args_bytes == 1U + 4U;
         case ACTION_REVOKE_SESSION:

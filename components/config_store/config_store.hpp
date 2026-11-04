@@ -24,12 +24,15 @@ struct DeviceSettings {
 
 constexpr std::size_t SESSION_ID_BYTES = 8U;
 constexpr std::size_t MAX_SESSIONS = 8U;
+constexpr std::size_t PC_NAME_BYTES = 32U;
 
 // One issued pairing session. use is a counter that grows with every handshake,
-// so the smallest is the least recently used.
+// so the smallest is the least recently used. pc_name is the name in its last
+// handshake, empty when that gave none.
 struct StoredSession {
     std::uint8_t  id[SESSION_ID_BYTES] = {};
     std::uint32_t use = 0U;
+    char          pc_name[PC_NAME_BYTES + 1U] = {};
 };
 
 // The fault record shared with DEVICE_INFO and the setup page (docs/SUPERVISOR.md).
