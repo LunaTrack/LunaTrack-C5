@@ -1,6 +1,6 @@
 # ESP32-C5 Firmware
 
-ESP-IDF 6.0 firmware for the ESP32-C5 on the facial_v2 main PCB. It will own the
+ESP-IDF 6.0 firmware for the ESP32-C5 on the LunaTrack main PCB. It will own the
 PC reliable-UDP control endpoint, UART forwarding to the AG32, SPI Slave HD QIO
 receive-buffer ownership and UDP forwarding.
 

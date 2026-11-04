@@ -12,7 +12,7 @@
 #include "udp_forwarder.hpp"
 #include "wifi_link.hpp"
 
-// facial_v2 C5 hw-test, stages 5 to 7 of the board bring-up (hdl repo
+// LunaTrack C5 hw-test, stages 5 to 7 of the board bring-up (hdl repo
 // docs/HW_TEST_BRINGUP.md): receives AG32 records over SPI QIO, exchanges
 // control frames over UART1 and prints a report every second on the console
 // (UART0 and USB Serial/JTAG). While a PC streams (stage 6), each record goes to
@@ -87,7 +87,7 @@ void server_task(void*) {
 } // namespace
 
 extern "C" void app_main() {
-    std::printf("\n===== facial_v2 C5 hw-test: stages 5 to 7 (AG32 link, Wi-Fi to the PC, cameras) =====\n");
+    std::printf("\n===== LunaTrack C5 hw-test: stages 5 to 7 (AG32 link, Wi-Fi to the PC, cameras) =====\n");
 
     // CRC-32 check value for "123456789" is 0xCBF43926.
     const std::uint8_t check[] = { '1', '2', '3', '4', '5', '6', '7', '8', '9' };

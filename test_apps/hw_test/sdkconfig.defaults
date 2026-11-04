@@ -1,4 +1,4 @@
-# facial_v2 C5 settings. sdkconfig itself is git-ignored and generated from
+# LunaTrack C5 settings. sdkconfig itself is git-ignored and generated from
 # this file: delete sdkconfig and rebuild after changing anything here.
 CONFIG_IDF_TARGET="esp32c5"
 

@@ -1,4 +1,4 @@
-# facial_v2 C5 partitions for the 16 MB flash (docs/FIRMWARE_UPDATE.md in the
+# LunaTrack C5 partitions for the 16 MB flash (docs/FIRMWARE_UPDATE.md in the
 # hdl repo): two OTA slots for the C5 image, which embeds the AG32 images, in
 # the first 4 MB, then the diagnostic logs (docs/DIAGNOSTIC_LOGS.md).
 # Name,   Type, SubType, Offset,   Size

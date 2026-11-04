@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage 6 PC receiver for the facial_v2 C5 hw-test firmware.
+"""Stage 6 PC receiver for the LunaTrack C5 hw-test firmware.
 
 Finds the C5 by its control v2 DISCOVERY broadcast (UDP port 47530), or takes
 its address from --c5, asks it for the AG32 records with the hw-test STREAM

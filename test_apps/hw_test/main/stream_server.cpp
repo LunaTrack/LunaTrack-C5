@@ -18,7 +18,7 @@ namespace {
 
 constexpr std::uint32_t STREAM_TIMEOUT_MS = 5000U;
 constexpr std::uint32_t DISCOVERY_PERIOD_MS = 1000U;
-constexpr char          DEVICE_NAME[] = "facial_v2 hw-test";
+constexpr char          DEVICE_NAME[] = "LunaTrack hw-test";
 
 constexpr std::uint8_t STREAM_MAGIC[] = { 'F', 'V', '2', 'T' };
 constexpr std::size_t  STREAM_REQUEST_BYTES = 7U;

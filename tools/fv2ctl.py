@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bench client for the facial_v2 PC-to-C5 control protocol v2.
+"""Bench client for the LunaTrack PC-to-C5 control protocol v2.
 
 Plays the PC side of hdl repo protocol/v2 (CONTROL_UDP.md, CONFIG_PARAMS.md,
 DATA_RECORD.md) so the C5 production firmware can be tested before the real PC
@@ -1699,7 +1699,7 @@ def build_parser():
     p.add_argument("action", choices=ACTIONS)
     p.add_argument("--yes", action="store_true", help="skip the factory-reset and clear-logs prompts")
     p = command("update", cmd_update, "send a C5 application image (UPDATE_BEGIN and TCP)")
-    p.add_argument("image", help="the C5 build's facial_v2.bin")
+    p.add_argument("image", help="the C5 build's lunatrack.bin")
     p.add_argument("--reboot", action="store_true", help="DEVICE_ACTION REBOOT once the image is ready")
     p.add_argument("--corrupt", action="store_true", help="flip one byte; the C5 must reject it")
     command("update-status", cmd_update_status, "UPDATE_STATUS")

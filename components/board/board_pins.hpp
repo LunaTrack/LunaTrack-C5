@@ -4,7 +4,7 @@
 
 namespace c5 {
 
-// ESP32-C5 pins on the facial_v2 main PCB (KiCad netlist of eda/main_pcb.kicad_sch
+// ESP32-C5 pins on the LunaTrack main PCB (KiCad netlist of eda/main_pcb.kicad_sch
 // in the hdl repo). The SPI pins are the SPI2 IO_MUX pins.
 //
 // GPIO0 and GPIO1 (AG32 SWDIO and SWCLK) belong to the AG32 debug port and stay
