@@ -5,8 +5,9 @@
 #include <cstdint>
 #include <cstring>
 
-// The EFF large wordlist, one lowercase word per line, LF line ends
-// (https://www.eff.org/dice, CC BY 3.0 US).
+// The EFF large wordlist, one lowercase word per line
+// (https://www.eff.org/dice, CC BY 3.0 US). A Windows checkout may give it CR LF
+// line ends, and it is embedded as it is on disk.
 extern const char wordlist_start[] asm("_binary_eff_large_wordlist_txt_start");
 extern const char wordlist_end[] asm("_binary_eff_large_wordlist_txt_end");
 
@@ -40,6 +41,7 @@ const char* word_at(std::size_t index, std::size_t& length) {
     const void* newline = std::memchr(cursor, '\n', (std::size_t) (wordlist_end - cursor));
 
     length = (std::size_t) ((newline != nullptr ? static_cast<const char*>(newline) : wordlist_end) - cursor);
+    if (length > 0U && cursor[length - 1U] == '\r') length--;
     return cursor;
 }
 
