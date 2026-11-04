@@ -7,7 +7,7 @@ namespace c5 {
 
 // Device settings of the CONFIGURE_DEVICE domain (hdl repo
 // protocol/v2/CONFIG_PARAMS.md), with their factory defaults. DEVICE_NAME is
-// empty for the default, facial-v2-XXXX from the device_id.
+// empty for the default, LunaTrack-XXXX from the device_id.
 struct DeviceSettings {
     std::uint8_t data_encryption = 1U;
     std::uint8_t log_forward = 0U;

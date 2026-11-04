@@ -35,11 +35,10 @@ constexpr std::size_t DEVICE_NAME_MAX_BYTES = 32U;
 // tag; the log ring sees only what passes, so LOG forwarding follows.
 void apply_c5_log_level(std::uint8_t level);
 
-// The default DEVICE_NAME, facial-v2-XXXX. CONFIG_PARAMS.md names the last two
+// The default DEVICE_NAME, LunaTrack-XXXX. CONFIG_PARAMS.md names the last two
 // device_id bytes, but device_id is the base MAC followed by two zero bytes
 // (components/udp_forwarder/discovery.cpp), so XXXX is taken from MAC bytes 4
-// and 5, the last two bytes that differ between boards. The setup access
-// point SSID uses the same rule.
+// and 5, the last two bytes that differ between boards.
 void default_device_name(char (&name)[DEVICE_NAME_MAX_BYTES + 1U]);
 
 // The application behind the control server: the device settings of

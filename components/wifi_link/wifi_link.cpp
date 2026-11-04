@@ -274,6 +274,9 @@ esp_err_t configure_dhcp_server() {
     return result;
 }
 
+// The power to go back to when a test ends, in the driver's quarter dBm.
+std::int8_t test_previous_tx_quarters = 80;
+
 void test_task(void*) {
     wifi_config_t config = {};
 
@@ -312,6 +315,7 @@ void test_task(void*) {
     // RUNNING, and must find the buffers wiped and the station idle.
     esp_wifi_disconnect();
     station_address.store(0U, std::memory_order_relaxed);
+    esp_wifi_set_max_tx_power(test_previous_tx_quarters);
 
     if (address != 0U) {
         esp_ip4_addr_t shown = {};
@@ -514,8 +518,14 @@ bool WifiLink::begin_test(const WifiSettings& settings) {
     test_last_reason.store(0U, std::memory_order_relaxed);
     test_disconnected.store(false, std::memory_order_relaxed);
 
+    // The radio is shared, so the access point follows the tested power until
+    // the test ends. A power too low to connect has to show here, not after a save.
+    esp_wifi_get_max_tx_power(&test_previous_tx_quarters);
+    this->set_tx_power(settings.tx_power_dbm);
+
     if (xTaskCreate(test_task, "wifi_test", 4096U, nullptr, 4U, nullptr) != pdPASS) {
         ESP_LOGE(TAG, "no memory for the test task");
+        esp_wifi_set_max_tx_power(test_previous_tx_quarters);
         wipe(test_ssid, sizeof(test_ssid));
         wipe(test_password, sizeof(test_password));
         publish_test(TestState::IDLE, 0U, 0U, 0U);

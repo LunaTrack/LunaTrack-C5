@@ -93,8 +93,10 @@ cleared, not in the recovery loops.
 ## Setup mode
 
 - **Access point.** SoftAP on 2.4 GHz, so that phones without 5 GHz support
-  can join. SSID `facial-v2-XXXX`, where `XXXX` is the last two `device_id`
-  bytes in hexadecimal. WPA2-PSK with the device key as the passphrase.
+  can join. The SSID is the device name followed by `-Setup`, the name cut to
+  fit 32 bytes, so `LunaTrack-XXXX-Setup` for a device with no stored name,
+  where `XXXX` is the last two `device_id` bytes in hexadecimal. A new name
+  applies at the next restart. WPA2-PSK with the device key as the passphrase.
 - **Web server.** `esp_http_server` at `192.168.4.1` with a captive-portal
   DNS that answers every name with that address. The page is a single HTML
   file, gzip-compressed and embedded in the firmware, talking to a JSON API
@@ -154,12 +156,15 @@ parser on the device), at most 512 bytes; a larger or malformed body gets
 | `GET /` | | The page, `text/html`, `Content-Encoding: gzip`, when the `Host` is `lunatrack.local` or `192.168.4.1` (any port) or absent; otherwise the redirect below |
 | `GET /api/status` | | See below |
 | `GET /api/scan` | | `{"networks":[{"ssid","rssi","channel","band":"2.4"\|"5","auth":"open"\|"wep"\|"wpa"\|"wpa2"\|"wpa3"\|"other"}]}`, at most 24, strongest first; blocks for the scan |
-| `POST /api/wifi` | `ssid`, `password`, `band` (0 5 GHz, 1 2.4 GHz, 2 both), `keep_password` (1: keep the stored password, allowed only when `ssid` equals the stored SSID) | `{"ok":true}`, then the C5 saves and restarts into `BOOT` |
-| `POST /api/wifi/test` | `ssid`, `password`, `keep_password` as above | `{"ok":true}`, or `409` while a test runs |
+| `POST /api/wifi` | `ssid`, `password`, `band` (0 5 GHz, 1 2.4 GHz, 2 both), `keep_password` (1: keep the stored password, allowed only when `ssid` equals the stored SSID), optional `tx_power` (2 to 20 dBm; absent keeps the saved power) | `{"ok":true}`, then the C5 saves and restarts into `BOOT` |
+| `POST /api/wifi/test` | `ssid`, `password`, `keep_password` as above, optional `tx_power` (absent uses the saved power). The test allows both bands, and the radio goes back to its previous power when it ends | `{"ok":true}`, or `409` while a test runs |
 | `GET /api/wifi/test` | | `{"state":"idle"\|"running"\|"connected"\|"failed","reason":N,"address":"a.b.c.d","channel":N}` |
 | `POST /api/device` | `name` (1–32 bytes, printable ASCII; empty restores the default) | `{"ok":true,"name":"..."}` |
 | `GET /api/key` | | `{"key":"..."}` |
 | `POST /api/key` | `confirm=regenerate` | `{"key":"..."}`: the new key, saved; every session is revoked; the access point keeps the old password until the next start |
+| `GET /api/sessions` | | `{"sessions":[{"id":"16 hex digits","pc_name":"..."}]}`, most recently used first; `pc_name` is empty when not known |
+| `POST /api/sessions/remove` | `id` (16 hex digits), or `all=1` | `{"ok":true}`; an unknown id is not an error |
+| `POST /api/capture/reset` | `confirm=reset` | `{"ok":true}`: the saved capture settings are erased, and the defaults apply at the next restart |
 | `GET /api/logs?cursor=N` | `cursor` from the previous `next`, absent for the oldest line kept | `{"next":N,"skipped":N,"lines":[{"seq","t":ms,"src":"C5"\|"AG32","level":0-3,"text"}]}`, at most 32 lines |
 | `POST /api/firmware` | Raw `application/octet-stream` body, the C5 `.bin` image (not form-encoded; exempt from the 512-byte form limit, streamed to the inactive OTA slot; no SHA-256 is sent because the access point is WPA2-protected) | `{"ok":true,"bytes":N}`; `400` (`image does not fit`, `invalid image`, `upload incomplete`), `409` (`upload running`, or `running firmware is on trial` while the running image has not passed its self-test: a restart rolls back, then the upload works), `500` (`flash error`). The new image boots after `POST /api/restart`, which first records the self-test baseline |
 | `POST /api/restart` | | `{"ok":true}`, then the restart into `BOOT` |
@@ -176,19 +181,23 @@ parser on the device), at most 512 bytes; a larger or malformed body gets
   "boots": 0,
   "reset_reason": 3,
   "timeout_s": 412,
-  "c5_version": "0.1.0+gcd1a83e",
+  "c5_version": "0.1.0+gcd1a83e.3fa81c02",
   "ag32": { "ready": true, "version": "...", "bitstream": "0123456789abcdef",
             "cameras": [ { "status": 3, "chip_id": 155 }, ... ] },
-  "device_name": "facial-v2-1a2b",
-  "ap_ssid": "facial-v2-1a2b",
-  "wifi": { "stored": true, "ssid": "home", "band": 0 },
+  "device_name": "LunaTrack-1A2B",
+  "ap_ssid": "LunaTrack-1A2B-Setup",
+  "ap_ssid_next": "LunaTrack-1A2B-Setup",
+  "wifi": { "stored": true, "ssid": "home", "band": 0, "tx_power": 20 },
+  "update": { "trial": false, "rolled_back": true, "error": 11, "detail": 1 },
   "stations": 1
 }
 ```
 
 `fault.code` 0 means setup mode was requested (SW3 or `ENTER_SETUP`).
 `timeout_s` 0 means setup mode does not time out. The stored Wi-Fi password
-is never returned.
+is never returned. `update.trial` means the running image has not passed its
+self-test. `update.rolled_back` means the last update did not stick, and stays
+until the next update; `error` and `detail` are those of `UPDATE_STATUS`.
 
 ## Failsafe
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Provision a facial_v2 ESP32-C5 board with its device key and optional Wi-Fi credentials.
+"""Provision a LunaTrack ESP32-C5 board with its device key and optional Wi-Fi credentials.
 
 Generates the device key (eight EFF large wordlist words, each capitalised, concatenated, at most
 63 bytes; it is both the PC pairing key and the setup access point WPA2 passphrase), builds an NVS
@@ -219,7 +219,7 @@ def print_key(key: str) -> None:
     print("| " + title.ljust(width - 1) + "|")
     print("| " + line.ljust(width - 1) + "|")
     print("+" + "-" * width + "+")
-    print("Setup access point: facial-v2-XXXX (XXXX = last two MAC bytes)")
+    print("Setup access point: LunaTrack-XXXX-Setup (XXXX = last two MAC bytes)")
 
 
 def selftest() -> int:
