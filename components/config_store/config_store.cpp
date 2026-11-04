@@ -27,7 +27,8 @@ constexpr char KEY_UPDATE[] = "update";
 // absent, so a firmware with a changed struct falls back to the defaults
 // instead of misreading old bytes.
 constexpr std::uint8_t DEVICE_LAYOUT = 1U;
-constexpr std::uint8_t SESSIONS_LAYOUT = 1U;
+constexpr std::uint8_t SESSIONS_LAYOUT = 2U;
+constexpr std::uint8_t SESSIONS_LAYOUT_UNNAMED = 1U;
 constexpr std::uint8_t CAPTURE_LAYOUT = 1U;
 constexpr std::uint8_t FAULT_LAYOUT = 1U;
 constexpr std::uint8_t UPDATE_LAYOUT = 1U;
@@ -48,6 +49,31 @@ bool read_blob(std::uint32_t handle, const char* key, void* target, std::size_t 
 
     if (nvs_get_blob(as_nvs(handle), key, target, &length) != ESP_OK) return false;
     return length == bytes;
+}
+
+// Reads the sessions of the layout before PC names, so that PCs paired then stay
+// paired. Their names stay empty until their next handshake.
+std::size_t load_unnamed_sessions(std::uint32_t handle, StoredSession (&sessions)[MAX_SESSIONS]) {
+    struct Unnamed {
+        std::uint8_t  id[SESSION_ID_BYTES];
+        std::uint32_t use;
+    };
+    struct Table {
+        std::uint8_t count;
+        Unnamed      sessions[MAX_SESSIONS];
+    };
+    Versioned<Table> stored {};
+
+    if (!read_blob(handle, KEY_SESSIONS, &stored, sizeof(stored)) || stored.layout != SESSIONS_LAYOUT_UNNAMED) return 0U;
+
+    const std::size_t count = stored.value.count <= MAX_SESSIONS ? stored.value.count : MAX_SESSIONS;
+
+    for (std::size_t index = 0U; index < count; index++) {
+        sessions[index] = StoredSession {};
+        std::memcpy(sessions[index].id, stored.value.sessions[index].id, SESSION_ID_BYTES);
+        sessions[index].use = stored.value.sessions[index].use;
+    }
+    return count;
 }
 
 void write_blob(std::uint32_t handle, const char* key, const void* source, std::size_t bytes) {
@@ -141,11 +167,16 @@ std::size_t ConfigStore::load_sessions(StoredSession (&sessions)[MAX_SESSIONS]) 
     };
     Versioned<Table> stored {};
 
-    if (!read_blob(this->handle, KEY_SESSIONS, &stored, sizeof(stored)) || stored.layout != SESSIONS_LAYOUT) return 0U;
+    if (!read_blob(this->handle, KEY_SESSIONS, &stored, sizeof(stored)) || stored.layout != SESSIONS_LAYOUT) {
+        return load_unnamed_sessions(this->handle, sessions);
+    }
 
     const std::size_t count = stored.value.count <= MAX_SESSIONS ? stored.value.count : MAX_SESSIONS;
 
-    for (std::size_t index = 0U; index < count; index++) sessions[index] = stored.value.sessions[index];
+    for (std::size_t index = 0U; index < count; index++) {
+        sessions[index] = stored.value.sessions[index];
+        sessions[index].pc_name[PC_NAME_BYTES] = '\0';
+    }
     return count;
 }
 

@@ -1114,12 +1114,22 @@ def cmd_capture_request(ptype, name):
 
 
 def cmd_sessions(args):
-    result = connect(args).result(T_DEVICE_ACTION, bytes([A_LIST_SESSIONS]))
-    total = result[0]
+    conn = connect(args)
+    lines = []
+    while True:
+        result = conn.result(T_DEVICE_ACTION, bytes([A_LIST_SESSIONS, len(lines)]))
+        total, count = result[0], result[1]
+        offset = 2
+        for _ in range(count):
+            session_id, idle, current, name_bytes = struct.unpack_from("<8sIBB", result, offset)
+            name = result[offset + 14 : offset + 14 + name_bytes].decode("utf-8", "replace")
+            offset += 14 + name_bytes
+            lines.append(f"  {session_id.hex()}  {name or 'unknown'}  idle {idle} s{'  (this connection)' if current else ''}")
+        if count == 0 or len(lines) >= total:
+            break
     print(f"{total} session(s)")
-    for index in range(total):
-        session_id, idle, current = struct.unpack_from("<8sIB", result, 1 + 13 * index)
-        print(f"  {session_id.hex()}  idle {idle} s{'  (this connection)' if current else ''}")
+    for line in lines:
+        print(line)
 
 
 def cmd_revoke(args):
