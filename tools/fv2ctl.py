@@ -592,6 +592,9 @@ def format_event(body):
             detail = f"CONNECTION_ENDING {ENDING_REASONS.get(reason, reason)}"
             if reason == 1:  # TAKEN_OVER: pc_name is the PC that took the device over (not authenticated here)
                 detail += f" by {name!r}"
+        elif event == 9:
+            camera, hblank, steps = struct.unpack("<BHB", data)
+            detail = f"CAMERA_TIMING_MARGIN camera={camera} hb={hblank} steps={steps}"
         else:
             detail = f"event {event} data={data.hex()}"
     except (struct.error, IndexError, Fv2Error):
