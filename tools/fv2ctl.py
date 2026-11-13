@@ -139,12 +139,13 @@ DISCONNECT_WAIT_S = 0.3
 # --- Parameter tables (CONFIG_PARAMS.md) ---------------------------------------------------------
 
 CAPTURE_PARAMS = {
-    "xclk_khz": 0x01, "led_pwm_hz": 0x02, "led_policy": 0x03, "led_duty": 0x10, "flip_x": 0x11,
-    "flip_y": 0x12, "roi_scale": 0x13, "roi_x": 0x14, "roi_y": 0x15, "aec_enable": 0x16,
+    "xclk_khz": 0x01, "led_pwm_hz": 0x02, "led_policy": 0x03, "turbo_enable": 0x04, "led_duty": 0x10,
+    "flip_x": 0x11, "flip_y": 0x12, "roi_scale": 0x13, "roi_x": 0x14, "roi_y": 0x15, "aec_enable": 0x16,
     "aec_target": 0x17, "exposure_us": 0x18, "gain": 0x19, "brightness": 0x1A, "contrast": 0x1B,
     "sharpness": 0x1C, "denoise": 0x1D, "anti_banding": 0x1E, "vblank_rows": 0x1F,
-    "hblank_pixels": 0x20, "test_pattern": 0x21, "raw_reg": 0x30, "actual_exposure_us": 0x40,
-    "actual_gain": 0x41, "chip_id": 0x42,
+    "hblank_pixels": 0x20, "test_pattern": 0x21, "fps_target": 0x22, "fps_unlock": 0x23, "raw_reg": 0x30,
+    "actual_exposure_us": 0x40, "actual_gain": 0x41, "chip_id": 0x42, "frame_rate": 0x43,
+    "frame_rate_max": 0x44, "readout_mode": 0x45,
 }
 DEVICE_PARAMS = {
     "data_encryption": 0x01, "log_forward": 0x02, "log_level_c5": 0x03, "log_level_ag32": 0x04,
@@ -591,6 +592,9 @@ def format_event(body):
             detail = f"CONNECTION_ENDING {ENDING_REASONS.get(reason, reason)}"
             if reason == 1:  # TAKEN_OVER: pc_name is the PC that took the device over (not authenticated here)
                 detail += f" by {name!r}"
+        elif event == 9:
+            camera, hblank, steps = struct.unpack("<BHB", data)
+            detail = f"CAMERA_TIMING_MARGIN camera={camera} hb={hblank} steps={steps}"
         else:
             detail = f"event {event} data={data.hex()}"
     except (struct.error, IndexError, Fv2Error):

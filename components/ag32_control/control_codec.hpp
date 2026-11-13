@@ -35,6 +35,7 @@ constexpr std::uint8_t CONTROL_EVENT_BOOTED = 1U;
 constexpr std::uint8_t CONTROL_EVENT_CAPTURE_STATE = 2U;
 constexpr std::uint8_t CONTROL_EVENT_CAPTURE_FAULT = 3U;
 constexpr std::uint8_t CONTROL_EVENT_CAMERA_FAULT = 4U;
+constexpr std::uint8_t CONTROL_EVENT_CAMERA_TIMING_MARGIN = 5U;
 
 // The AG32's ControlChannel limits (transport_types.hpp): payload bytes, and
 // encoded bytes without the 0x00 terminator.

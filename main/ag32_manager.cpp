@@ -540,6 +540,15 @@ void Ag32Manager::handle_event(const std::uint8_t* data, std::size_t bytes) {
         this->send_event(c5::EVENT_CAMERA_FAULT, data + 1U, 2U);
         break;
 
+    // The AG32's drift watchdog lengthened a camera's row, so its frame rate
+    // may now be lower than the target; the PC shows a notice.
+    case c5::CONTROL_EVENT_CAMERA_TIMING_MARGIN:
+        if (bytes < 5U) break;
+        ESP_LOGW(TAG, "camera %u timing margin: Hb %u, step %u", (unsigned) data[1], (unsigned) read_le16(data + 2U),
+                 (unsigned) data[4]);
+        this->send_event(c5::EVENT_CAMERA_TIMING_MARGIN, data + 1U, 4U);
+        break;
+
     default:
         ESP_LOGW(TAG, "unknown AG32 event %u", (unsigned) data[0]);
         break;

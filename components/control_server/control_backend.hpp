@@ -50,6 +50,7 @@ constexpr std::uint8_t EVENT_CONFIG_CHANGED = 5U;
 constexpr std::uint8_t EVENT_UPDATE_PROGRESS = 6U;
 constexpr std::uint8_t EVENT_ENCRYPTION_POLICY = 7U;
 constexpr std::uint8_t EVENT_CONNECTION_ENDING = 8U;
+constexpr std::uint8_t EVENT_CAMERA_TIMING_MARGIN = 9U;
 
 // CONNECTION_ENDING reasons. ENDING_NONE is no reason on the wire: the end
 // goes unannounced (after DISCONNECT, or a reclaim from the same endpoint).
