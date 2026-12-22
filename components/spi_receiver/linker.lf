@@ -1,0 +1,10 @@
+# ESP-IDF 6.0 places the SPI slave HD interrupt handler in IRAM
+# (CONFIG_SPI_SLAVE_ISR_IN_IRAM), but not the HAL functions it calls: its
+# linker fragment covers spi_slave_hal_iram and leaves spi_slave_hd_hal in
+# flash. SpiReceiver registers the interrupt with ESP_INTR_FLAG_IRAM, so a call
+# into flash while the cache is off would crash the C5. After an ESP-IDF update,
+# check that `nm` still shows every spi_slave_hd_hal_* function at 0x408xxxxx.
+[mapping:spi_receiver_slave_hd_hal]
+archive: libesp_hal_gpspi.a
+entries:
+    spi_slave_hd_hal (noflash)

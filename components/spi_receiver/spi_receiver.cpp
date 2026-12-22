@@ -8,6 +8,7 @@
 #include <driver/gpio.h>
 #include <driver/spi_slave_hd.h>
 #include <esp_err.h>
+#include <esp_intr_alloc.h>
 #include <esp_memory_utils.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -141,6 +142,12 @@ void SpiReceiver::start(RecordSink& sink, bool count_cs_edges) {
     bus_config.data7_io_num = -1;
     bus_config.max_transfer_sz = BUFFER_BYTES;
     bus_config.flags = SPICOMMON_BUSFLAG_QUAD;
+
+    // The interrupt loads the DMA for the next record and drives READY, so it
+    // must also run while a flash write (an NVS save, a log erase) has the cache
+    // off. Everything it calls then has to be in internal RAM: linker.lf moves
+    // the part of the driver that ESP-IDF leaves in flash.
+    bus_config.intr_flags = ESP_INTR_FLAG_IRAM;
 
     spi_slave_hd_slot_config_t slot_config = {};
 
