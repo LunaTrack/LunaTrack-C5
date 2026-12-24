@@ -66,13 +66,20 @@ CONFIG_LWIP_TCPIP_TASK_PRIO=18
 CONFIG_LWIP_MAX_SOCKETS=16
 
 # PSRAM holds the boot log in noinit memory, which survives a software reset
-# (hdl repo docs/DIAGNOSTIC_LOGS.md). Only explicit allocations go there, so
-# malloc, lwIP and Wi-Fi stay in internal RAM as before. 40 MHz needs no
-# timing tuning: above it, every start-up writes a tuning pattern at PSRAM
-# offset 1 MB, inside the boot log slots.
+# (hdl repo docs/DIAGNOSTIC_LOGS.md). 40 MHz needs no timing tuning: above it,
+# every start-up writes a tuning pattern at PSRAM offset 1 MB, inside the boot
+# log slots.
+#
+# PSRAM stays out of the heap (USE_MEMMAP). With USE_CAPS_ALLOC the C5 serves
+# heap_caps_malloc(MALLOC_CAP_DEFAULT) from PSRAM before internal RAM, and the
+# SPI slave driver allocates a table that way which its interrupt reads for
+# every record. PSRAM cannot be read while the flash is written, so a save
+# during capture crashed the C5. Without the heap, start-up prints "Failed to
+# allocate dummy cacheline for PSRAM memory barrier!": harmless, the barrier
+# serves DMA from PSRAM, which this firmware does not use.
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_SPEED_40M=y
-CONFIG_SPIRAM_USE_CAPS_ALLOC=y
+CONFIG_SPIRAM_USE_MEMMAP=y
 CONFIG_SPIRAM_ALLOW_NOINIT_SEG_EXTERNAL_MEMORY=y
 
 # Memory protection off. ESP-IDF 6.0 enables it by default on the ESP32-C5
