@@ -53,25 +53,21 @@ spi_slave_hd_data_t transactions[BUFFER_COUNT];
 // A netbuf for one receive buffer. netbuf_alloc() reserves room in front of
 // the payload for the UDP, IP and link headers, so lwIP sends the record in
 // place. With 4-byte lwIP memory alignment the payload lands on a word
-// boundary; checked here because the SPI DMA needs it. While the Wi-Fi driver
-// still holds many records the heap may run short: wait, the buffer stays
-// unposted meanwhile and READY low.
+// boundary; checked here because the SPI DMA needs it. Returns nullptr when the
+// heap is short, which can happen while the Wi-Fi driver holds many records.
 netbuf* allocate_buffer() {
-    while (true) {
-        netbuf* const buffer = netbuf_new();
-        void* const   payload = buffer != nullptr ? netbuf_alloc(buffer, BUFFER_BYTES) : nullptr;
+    netbuf* const buffer = netbuf_new();
+    void* const   payload = buffer != nullptr ? netbuf_alloc(buffer, BUFFER_BYTES) : nullptr;
 
-        if (payload != nullptr) {
-            const bool aligned = (std::uintptr_t) payload % 4U == 0U;
-
-            ESP_ERROR_CHECK(aligned && esp_ptr_dma_capable(payload) ? ESP_OK : ESP_ERR_INVALID_STATE);
-            return buffer;
-        }
-
+    if (payload == nullptr) {
         if (buffer != nullptr) netbuf_delete(buffer);
-
-        vTaskDelay(1);
+        return nullptr;
     }
+
+    const bool aligned = (std::uintptr_t) payload % 4U == 0U;
+
+    ESP_ERROR_CHECK(aligned && esp_ptr_dma_capable(payload) ? ESP_OK : ESP_ERR_INVALID_STATE);
+    return buffer;
 }
 
 // Error flags of the slave's DMA interrupt register (bit positions from
@@ -184,7 +180,8 @@ void SpiReceiver::start(RecordSink& sink, bool count_cs_edges) {
     this->print_slave_state();
 
     for (std::uint32_t index = 0U; index < BUFFER_COUNT; index++) {
-        buffers[index] = allocate_buffer();
+        // Nothing streams yet, so waiting for memory costs nothing here.
+        while ((buffers[index] = allocate_buffer()) == nullptr) vTaskDelay(1);
         this->post(index);
     }
 }
@@ -198,7 +195,14 @@ void SpiReceiver::run() {
         // The receive callback has already counted this buffer out and updated READY.
         const std::uint32_t index = (std::uint32_t) (std::uintptr_t) done->arg;
 
-        if (this->sink->on_record(buffers[index], done->trans_len)) buffers[index] = allocate_buffer();
+        // The replacement comes first. Waiting for memory after the record is gone
+        // would keep READY low until the AG32 overruns its queues, so without a
+        // replacement the record is dropped and its buffer posted again.
+        netbuf* const fresh = allocate_buffer();
+
+        if (fresh == nullptr) this->unbuffered++;
+        else if (this->sink->on_record(buffers[index], done->trans_len)) buffers[index] = fresh;
+        else netbuf_delete(fresh);
 
         this->post(index);
     }
@@ -245,6 +249,10 @@ void SpiReceiver::print_slave_state() const {
 
 std::uint32_t SpiReceiver::cs_edges() const {
     return cs_falling_edges.load(std::memory_order_relaxed);
+}
+
+std::uint32_t SpiReceiver::unbuffered_records() const {
+    return this->unbuffered.load(std::memory_order_relaxed);
 }
 
 std::uint32_t SpiReceiver::ready_low_events() const {

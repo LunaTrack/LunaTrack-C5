@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -14,8 +15,8 @@ namespace c5 {
 class RecordSink {
 public:
     // Returns true when the sink took the netbuf (it deletes it, possibly after
-    // trimming and sending it) and the receiver must allocate a fresh one, or
-    // false to have the same buffer posted again. Receiver task only.
+    // trimming and sending it) and the receiver posts a fresh one, or false to
+    // have the same buffer posted again. Receiver task only.
     virtual bool on_record(netbuf* record, std::size_t length) = 0;
 
 protected:
@@ -47,6 +48,10 @@ public:
     // the receive callback dropped READY: the receiver task fell behind.
     std::uint32_t ready_low_events() const;
 
+    // Records dropped before they reached the sink, because the heap had no room
+    // for a buffer to replace theirs.
+    std::uint32_t unbuffered_records() const;
+
     // While held, READY stays low even with buffers posted, so the AG32 stops
     // starting records.
     void hold_ready(bool held);
@@ -64,7 +69,8 @@ public:
 private:
     void post(std::uint32_t buffer_index);
 
-    RecordSink* sink = nullptr;
+    RecordSink*                sink = nullptr;
+    std::atomic<std::uint32_t> unbuffered { 0U };
 };
 
 } // namespace c5

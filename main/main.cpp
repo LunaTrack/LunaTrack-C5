@@ -663,7 +663,7 @@ void print_report(std::uint8_t state, std::uint16_t epoch) {
     report_line(1U,
                 now_us,
                 "data path problems: %u records dropped, %u send retries, READY low %u times",
-                (unsigned) forward.dropped,
+                (unsigned) (forward.dropped + receiver.unbuffered_records()),
                 (unsigned) forward.retries,
                 (unsigned) receiver.ready_low_events());
     report_line(2U,

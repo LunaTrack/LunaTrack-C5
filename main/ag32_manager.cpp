@@ -91,6 +91,11 @@ constexpr std::uint8_t CAMERA_FAULTED = 0x04U;
 
 constexpr std::size_t CAMERA_COUNT = 3U;
 
+// Capture fault QUEUE_OVERRUN (hdl repo protocol/uart/CONTROL_UART.md, "Fault
+// codes"), and the cause of a fault whose EVENT was lost: STATUS has no cause.
+constexpr std::uint8_t CAPTURE_FAULT_UNKNOWN = 0U;
+constexpr std::uint8_t CAPTURE_FAULT_QUEUE_OVERRUN = 4U;
+
 constexpr std::uint8_t FAULT_AG32_UNREACHABLE = 3U;
 constexpr std::uint8_t FAULT_AG32_PROGRAMMING = 4U;
 constexpr std::uint8_t FAULT_CAMERA = 5U;
@@ -528,6 +533,10 @@ void Ag32Manager::handle_event(const std::uint8_t* data, std::size_t bytes) {
         // not mark the new epoch faulted.
         this->capture_state(state, epoch);
         if (faulted_epoch == epoch) this->set_capture(CAPTURE_FAULT, epoch);
+
+        // Kept for the STATUS poll that handles this fault after the back-off.
+        this->fault_cause = data[1];
+        this->fault_cause_epoch = faulted_epoch;
 
         this->send_event(c5::EVENT_CAPTURE_FAULT, data + 1U, 3U);
         this->capture_fault_seen(faulted_epoch);
@@ -1179,10 +1188,21 @@ void Ag32Manager::capture_fault_seen(std::uint16_t faulted_epoch) {
 
     if (this->last_restart_us != 0 && now_us - this->last_restart_us < RESTART_BACKOFF_US) return;
 
-    const std::uint32_t now_s = (std::uint32_t) (now_us / 1000000);
-    const std::size_t   window = sizeof(this->fault_times_s) / sizeof(this->fault_times_s[0]);
+    const std::uint8_t cause = this->fault_cause_epoch == faulted_epoch ? this->fault_cause : CAPTURE_FAULT_UNKNOWN;
 
     this->totals.capture_faults++;
+
+    // The records did not leave in time, because Wi-Fi or a flash write held them
+    // up. The cameras and the AG32 are fine, setup mode could not help, and it
+    // would take the device away from the PC, so this never counts as a loop.
+    if (cause != CAPTURE_FAULT_QUEUE_OVERRUN) this->count_capture_fault((std::uint32_t) (now_us / 1000000));
+
+    this->restart_capture();
+}
+
+void Ag32Manager::count_capture_fault(std::uint32_t now_s) {
+    const std::size_t window = sizeof(this->fault_times_s) / sizeof(this->fault_times_s[0]);
+
     this->fault_times_s[this->fault_index % window] = now_s;
     this->fault_index++;
 
@@ -1191,8 +1211,6 @@ void Ag32Manager::capture_fault_seen(std::uint16_t faulted_epoch) {
         ESP_LOGE(TAG, "%u capture faults within %u s", (unsigned) window, (unsigned) FAULT_WINDOW_S);
         if (this->record_fault != nullptr) this->record_fault(FAULT_CAPTURE_LOOP);
     }
-
-    this->restart_capture();
 }
 
 void Ag32Manager::restart_capture() {

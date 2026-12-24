@@ -211,6 +211,7 @@ private:
     void serve_self_test();
     void poll_status();
     void capture_fault_seen(std::uint16_t epoch);
+    void count_capture_fault(std::uint32_t now_s);
     void restart_capture();
     bool capture_command(std::uint8_t type, std::uint16_t& epoch, std::uint8_t& reason, std::uint8_t& detail);
     void configure(const Command& command, c5::CommandResult& result);
@@ -262,6 +263,8 @@ private:
     std::uint32_t      missed_polls = 0U;
     std::int64_t       retry_at_us = 0;
     std::int64_t       last_restart_us = 0;
+    std::uint8_t       fault_cause = 0U;
+    std::uint16_t      fault_cause_epoch = 0U;
     std::uint32_t      fault_times_s[5] = {};
     std::size_t        fault_index = 0U;
     std::uint32_t      start_timeouts = 0U;
