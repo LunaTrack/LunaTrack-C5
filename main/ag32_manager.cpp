@@ -540,6 +540,14 @@ void Ag32Manager::handle_event(const std::uint8_t* data, std::size_t bytes) {
         this->send_event(c5::EVENT_CAMERA_FAULT, data + 1U, 2U);
         break;
 
+    // The AG32 sets a camera up again by itself, for example after a loose
+    // cable; the PC shows it and leaves the camera out meanwhile.
+    case c5::CONTROL_EVENT_CAMERA_RECONNECT:
+        if (bytes < 3U) break;
+        ESP_LOGW(TAG, "camera %u %s", (unsigned) data[1], data[2] != 0U ? "reconnecting" : "is back");
+        this->send_event(c5::EVENT_CAMERA_RECONNECT, data + 1U, 2U);
+        break;
+
     // The AG32's drift watchdog lengthened a camera's row, so its frame rate
     // may now be lower than the target; the PC shows a notice.
     case c5::CONTROL_EVENT_CAMERA_TIMING_MARGIN:

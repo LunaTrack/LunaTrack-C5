@@ -36,10 +36,12 @@ there.
    `HELLO`, without a fault. A camera that is not ready is retried by resetting
    the AG32, since it may come up the next time: once while other cameras are
    ready (each reset costs about 2.5 s), up to 3 times when none is. A camera that
-   stays bad is no fault: the AG32 leaves it out of capture and reports it
-   (`CAMERA_FAULT`, the `STATUS` camera bytes), and the C5 only logs a warning.
-   Only when no camera is ready does the C5 record the camera fault, because
-   capture cannot start then.
+   stays bad is no fault: the AG32 leaves it out of capture, reports it
+   (`CAMERA_FAULT`, the `STATUS` camera bytes) and goes on trying it, and the C5
+   only logs a warning. The same holds for a camera that is lost later
+   (`CAMERA_RECONNECT`); the C5 only forwards these events. Only when no camera
+   is ready after the bring-up does the C5 record the camera fault, because
+   there is nothing to capture then.
 5. **Wi-Fi.** Without stored credentials, record *no Wi-Fi credentials* and
    enter `SETUP`. Otherwise start the station on the configured band.
 6. **RUN.** Once the station has an address, start the control server and

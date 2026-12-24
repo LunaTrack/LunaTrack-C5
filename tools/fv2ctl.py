@@ -595,6 +595,9 @@ def format_event(body):
         elif event == 9:
             camera, hblank, steps = struct.unpack("<BHB", data)
             detail = f"CAMERA_TIMING_MARGIN camera={camera} hb={hblank} steps={steps}"
+        elif event == 10:
+            camera, state = struct.unpack("<BB", data)
+            detail = f"CAMERA_RECONNECT camera={camera} {'reconnecting' if state else 'back'}"
         else:
             detail = f"event {event} data={data.hex()}"
     except (struct.error, IndexError, Fv2Error):
