@@ -169,14 +169,14 @@ bool Ag32Link::request(std::uint8_t type,
     if (this->transaction == 0U) this->transaction = 1U;
 
     ControlFrame frame;
-    std::uint8_t encoded[CONTROL_ENCODED_MAX_BYTES + 1U];
+    std::uint8_t encoded[CONTROL_REQUEST_MAX_BYTES];
 
     frame.type = type;
     frame.transaction = this->transaction++;
     frame.payload_bytes = (std::uint16_t) payload_bytes;
     if (payload_bytes > 0U && payload != nullptr) std::memcpy(frame.payload, payload, payload_bytes);
 
-    const std::size_t encoded_bytes = encode_control_frame(frame, encoded);
+    const std::size_t encoded_bytes = encode_control_request(frame, encoded);
 
     if (encoded_bytes == 0U) {
         xSemaphoreGive(mutex);

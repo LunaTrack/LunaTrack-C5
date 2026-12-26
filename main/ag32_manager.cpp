@@ -29,7 +29,13 @@ constexpr UBaseType_t   COMMAND_DEPTH = 4U;
 // UART reply timeouts (hdl repo protocol/uart/CONTROL_UART.md); the link
 // retransmits up to three times on its own.
 constexpr std::uint32_t QUERY_TIMEOUT_MS = 100U;
-constexpr std::uint32_t COMMAND_TIMEOUT_MS = 1000U;
+// START and RESTART are answered once the cameras are armed, which the AG32
+// bounds at 500 ms.
+constexpr std::uint32_t CAPTURE_TIMEOUT_MS = 1000U;
+// A lost request costs the user this much waiting. All four attempts together
+// last longer than the AG32 needs for the largest change, about 0.6 s, and end
+// before the PC gives up after 3.1 s, so the PC learns the reason.
+constexpr std::uint32_t CONFIGURE_TIMEOUT_MS = 250U;
 
 // After a reset the AG32 brings its cameras up first and announces itself with
 // EVENT BOOTED, about 2 s later; HELLO goes out anyway after 5 s.
@@ -1067,7 +1073,7 @@ bool Ag32Manager::push_profile() {
             this->payload[0] = CONFIGURE_SET;
             this->payload[1] = (std::uint8_t) entries;
 
-            if (!this->request(c5::CONTROL_CONFIGURE_CAPTURE, this->payload, 2U + entries * ENTRY_BYTES, COMMAND_TIMEOUT_MS))
+            if (!this->request(c5::CONTROL_CONFIGURE_CAPTURE, this->payload, 2U + entries * ENTRY_BYTES, CONFIGURE_TIMEOUT_MS))
                 return false;
 
             // A profile the AG32 refuses (saved by older firmware, say) is
@@ -1239,7 +1245,7 @@ void Ag32Manager::restart_capture() {
 bool Ag32Manager::capture_command(std::uint8_t type, std::uint16_t& epoch, std::uint8_t& reason, std::uint8_t& detail) {
     // STOP is answered once the FPGA acknowledges it; START and RESTART wait for
     // the cameras to arm.
-    const std::uint32_t timeout_ms = type == c5::CONTROL_STOP_CAPTURE ? QUERY_TIMEOUT_MS : COMMAND_TIMEOUT_MS;
+    const std::uint32_t timeout_ms = type == c5::CONTROL_STOP_CAPTURE ? QUERY_TIMEOUT_MS : CAPTURE_TIMEOUT_MS;
 
     reason = c5::REASON_OK;
     detail = 0xFFU;
@@ -1288,7 +1294,7 @@ void Ag32Manager::configure(const Command& command, c5::CommandResult& result) {
     }
 
     // The configure body is the UART payload as it is.
-    if (!this->request(c5::CONTROL_CONFIGURE_CAPTURE, command.body, command.body_bytes, COMMAND_TIMEOUT_MS)) {
+    if (!this->request(c5::CONTROL_CONFIGURE_CAPTURE, command.body, command.body_bytes, CONFIGURE_TIMEOUT_MS)) {
         result = c5::CommandResult::nack(c5::REASON_TIMEOUT, 0xFFU, reason_text(c5::REASON_TIMEOUT));
         return;
     }
@@ -1351,7 +1357,7 @@ void Ag32Manager::save_profile(const std::uint8_t* entries,
     for (const std::uint8_t target : TARGETS) {
         const std::uint8_t get[2U + ENTRY_BYTES] = { CONFIGURE_GET, 1U, WILDCARD, target, 0U, 0U, 0U, 0U };
 
-        if (!this->request(c5::CONTROL_CONFIGURE_CAPTURE, get, sizeof(get), COMMAND_TIMEOUT_MS)) {
+        if (!this->request(c5::CONTROL_CONFIGURE_CAPTURE, get, sizeof(get), CONFIGURE_TIMEOUT_MS)) {
             result = c5::CommandResult::nack(c5::REASON_TIMEOUT, 0xFFU, reason_text(c5::REASON_TIMEOUT));
             return;
         }

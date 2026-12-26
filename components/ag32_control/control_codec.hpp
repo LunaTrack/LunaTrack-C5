@@ -45,6 +45,8 @@ constexpr std::size_t CONTROL_HEADER_BYTES = 6U;
 constexpr std::size_t CONTROL_CRC_BYTES = 2U;
 constexpr std::size_t CONTROL_DECODED_MAX_BYTES = CONTROL_HEADER_BYTES + CONTROL_MAX_PAYLOAD_BYTES + CONTROL_CRC_BYTES;
 constexpr std::size_t CONTROL_ENCODED_MAX_BYTES = CONTROL_DECODED_MAX_BYTES + 1U;
+// A request on the wire, between its two 0x00 delimiters.
+constexpr std::size_t CONTROL_REQUEST_MAX_BYTES = CONTROL_ENCODED_MAX_BYTES + 2U;
 
 struct ControlFrame {
     std::uint8_t  type = 0U;
@@ -65,10 +67,13 @@ std::size_t cobs_encode(const std::uint8_t* input, std::size_t bytes, std::uint8
 // capacity.
 std::size_t cobs_decode(const std::uint8_t* input, std::size_t bytes, std::uint8_t* output, std::size_t capacity);
 
-// Encodes frame for the wire, 0x00 terminator included, into output, which
-// needs CONTROL_ENCODED_MAX_BYTES + 1 bytes. Returns the length on the wire, or
-// 0 when the payload is longer than CONTROL_MAX_PAYLOAD_BYTES.
-std::size_t encode_control_frame(const ControlFrame& frame, std::uint8_t* output);
+// Encodes a request for the wire into output, which needs
+// CONTROL_REQUEST_MAX_BYTES: a 0x00, the COBS frame and its 0x00 terminator. The
+// first 0x00 ends a request that lost its terminator on the way, which would
+// otherwise spoil this one too; the AG32 ignores the empty frame it makes after
+// an intact one. Returns the length on the wire, or 0 when the payload is
+// longer than CONTROL_MAX_PAYLOAD_BYTES.
+std::size_t encode_control_request(const ControlFrame& frame, std::uint8_t* output);
 
 // Decodes one frame as read from the wire, without its 0x00 terminator, into
 // frame and decoded, which keeps the raw decoded bytes for diagnostics and
