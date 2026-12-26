@@ -29,7 +29,13 @@ constexpr UBaseType_t   COMMAND_DEPTH = 4U;
 // UART reply timeouts (hdl repo protocol/uart/CONTROL_UART.md); the link
 // retransmits up to three times on its own.
 constexpr std::uint32_t QUERY_TIMEOUT_MS = 100U;
-constexpr std::uint32_t COMMAND_TIMEOUT_MS = 1000U;
+// START and RESTART are answered once the cameras are armed, which the AG32
+// bounds at 500 ms.
+constexpr std::uint32_t CAPTURE_TIMEOUT_MS = 1000U;
+// A lost request costs the user this much waiting. All four attempts together
+// last longer than the AG32 needs for the largest change, about 0.6 s, and end
+// before the PC gives up after 3.1 s, so the PC learns the reason.
+constexpr std::uint32_t CONFIGURE_TIMEOUT_MS = 250U;
 
 // After a reset the AG32 brings its cameras up first and announces itself with
 // EVENT BOOTED, about 2 s later; HELLO goes out anyway after 5 s.
@@ -90,6 +96,11 @@ constexpr std::uint8_t CAMERA_CONFIGURED = 0x02U;
 constexpr std::uint8_t CAMERA_FAULTED = 0x04U;
 
 constexpr std::size_t CAMERA_COUNT = 3U;
+
+// Capture fault QUEUE_OVERRUN (hdl repo protocol/uart/CONTROL_UART.md, "Fault
+// codes"), and the cause of a fault whose EVENT was lost: STATUS has no cause.
+constexpr std::uint8_t CAPTURE_FAULT_UNKNOWN = 0U;
+constexpr std::uint8_t CAPTURE_FAULT_QUEUE_OVERRUN = 4U;
 
 constexpr std::uint8_t FAULT_AG32_UNREACHABLE = 3U;
 constexpr std::uint8_t FAULT_AG32_PROGRAMMING = 4U;
@@ -528,6 +539,10 @@ void Ag32Manager::handle_event(const std::uint8_t* data, std::size_t bytes) {
         // not mark the new epoch faulted.
         this->capture_state(state, epoch);
         if (faulted_epoch == epoch) this->set_capture(CAPTURE_FAULT, epoch);
+
+        // Kept for the STATUS poll that handles this fault after the back-off.
+        this->fault_cause = data[1];
+        this->fault_cause_epoch = faulted_epoch;
 
         this->send_event(c5::EVENT_CAPTURE_FAULT, data + 1U, 3U);
         this->capture_fault_seen(faulted_epoch);
@@ -1058,7 +1073,7 @@ bool Ag32Manager::push_profile() {
             this->payload[0] = CONFIGURE_SET;
             this->payload[1] = (std::uint8_t) entries;
 
-            if (!this->request(c5::CONTROL_CONFIGURE_CAPTURE, this->payload, 2U + entries * ENTRY_BYTES, COMMAND_TIMEOUT_MS))
+            if (!this->request(c5::CONTROL_CONFIGURE_CAPTURE, this->payload, 2U + entries * ENTRY_BYTES, CONFIGURE_TIMEOUT_MS))
                 return false;
 
             // A profile the AG32 refuses (saved by older firmware, say) is
@@ -1179,10 +1194,21 @@ void Ag32Manager::capture_fault_seen(std::uint16_t faulted_epoch) {
 
     if (this->last_restart_us != 0 && now_us - this->last_restart_us < RESTART_BACKOFF_US) return;
 
-    const std::uint32_t now_s = (std::uint32_t) (now_us / 1000000);
-    const std::size_t   window = sizeof(this->fault_times_s) / sizeof(this->fault_times_s[0]);
+    const std::uint8_t cause = this->fault_cause_epoch == faulted_epoch ? this->fault_cause : CAPTURE_FAULT_UNKNOWN;
 
     this->totals.capture_faults++;
+
+    // The records did not leave in time, because Wi-Fi or a flash write held them
+    // up. The cameras and the AG32 are fine, setup mode could not help, and it
+    // would take the device away from the PC, so this never counts as a loop.
+    if (cause != CAPTURE_FAULT_QUEUE_OVERRUN) this->count_capture_fault((std::uint32_t) (now_us / 1000000));
+
+    this->restart_capture();
+}
+
+void Ag32Manager::count_capture_fault(std::uint32_t now_s) {
+    const std::size_t window = sizeof(this->fault_times_s) / sizeof(this->fault_times_s[0]);
+
     this->fault_times_s[this->fault_index % window] = now_s;
     this->fault_index++;
 
@@ -1191,8 +1217,6 @@ void Ag32Manager::capture_fault_seen(std::uint16_t faulted_epoch) {
         ESP_LOGE(TAG, "%u capture faults within %u s", (unsigned) window, (unsigned) FAULT_WINDOW_S);
         if (this->record_fault != nullptr) this->record_fault(FAULT_CAPTURE_LOOP);
     }
-
-    this->restart_capture();
 }
 
 void Ag32Manager::restart_capture() {
@@ -1221,7 +1245,7 @@ void Ag32Manager::restart_capture() {
 bool Ag32Manager::capture_command(std::uint8_t type, std::uint16_t& epoch, std::uint8_t& reason, std::uint8_t& detail) {
     // STOP is answered once the FPGA acknowledges it; START and RESTART wait for
     // the cameras to arm.
-    const std::uint32_t timeout_ms = type == c5::CONTROL_STOP_CAPTURE ? QUERY_TIMEOUT_MS : COMMAND_TIMEOUT_MS;
+    const std::uint32_t timeout_ms = type == c5::CONTROL_STOP_CAPTURE ? QUERY_TIMEOUT_MS : CAPTURE_TIMEOUT_MS;
 
     reason = c5::REASON_OK;
     detail = 0xFFU;
@@ -1270,7 +1294,7 @@ void Ag32Manager::configure(const Command& command, c5::CommandResult& result) {
     }
 
     // The configure body is the UART payload as it is.
-    if (!this->request(c5::CONTROL_CONFIGURE_CAPTURE, command.body, command.body_bytes, COMMAND_TIMEOUT_MS)) {
+    if (!this->request(c5::CONTROL_CONFIGURE_CAPTURE, command.body, command.body_bytes, CONFIGURE_TIMEOUT_MS)) {
         result = c5::CommandResult::nack(c5::REASON_TIMEOUT, 0xFFU, reason_text(c5::REASON_TIMEOUT));
         return;
     }
@@ -1333,7 +1357,7 @@ void Ag32Manager::save_profile(const std::uint8_t* entries,
     for (const std::uint8_t target : TARGETS) {
         const std::uint8_t get[2U + ENTRY_BYTES] = { CONFIGURE_GET, 1U, WILDCARD, target, 0U, 0U, 0U, 0U };
 
-        if (!this->request(c5::CONTROL_CONFIGURE_CAPTURE, get, sizeof(get), COMMAND_TIMEOUT_MS)) {
+        if (!this->request(c5::CONTROL_CONFIGURE_CAPTURE, get, sizeof(get), CONFIGURE_TIMEOUT_MS)) {
             result = c5::CommandResult::nack(c5::REASON_TIMEOUT, 0xFFU, reason_text(c5::REASON_TIMEOUT));
             return;
         }

@@ -17,6 +17,7 @@ constexpr std::uint32_t TICK_MS = 100U;
 constexpr std::uint32_t QUERY_TICKS = 5U;
 constexpr std::uint32_t QUERY_TIMEOUT_MS = 100U;
 constexpr std::uint32_t COMMAND_TIMEOUT_MS = 1000U;
+constexpr std::uint32_t CONFIGURE_TIMEOUT_MS = 250U;
 constexpr std::uint32_t COMMAND_BACKOFF_MS = 1000U;
 
 // UART v2: request type, then the STATUS result (protocol/uart/CONTROL_UART.md):
@@ -94,7 +95,7 @@ void ControlClient::run_configure() {
     request.payload_bytes = (std::uint16_t) this->configure_bytes;
     for (std::size_t index = 0U; index < this->configure_bytes; index++) request.payload[index] = this->configure_payload[index];
 
-    const bool answered = this->link.exchange(request, COMMAND_TIMEOUT_MS, reply);
+    const bool answered = this->link.exchange(request, CONFIGURE_TIMEOUT_MS, reply);
 
     if (this->configure_done != nullptr) this->configure_done(answered ? &reply : nullptr, this->configure_context);
 

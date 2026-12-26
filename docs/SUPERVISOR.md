@@ -72,6 +72,7 @@ Recoverable faults are handled in `RUN` without leaving it:
 | A single panic or watchdog reset | Restart; counted by the crash-loop check. |
 | Wi-Fi disconnect | Reconnect in the background; the PC reconnects with `PROBE`. |
 | AG32 capture `FAULT` | Send `RESTART_CAPTURE` if a PC is streaming, otherwise leave it latched until the next `START_CAPTURE`. |
+| Wi-Fi too slow, or stalled | Records wait for a free TX buffer for 10 ms at most and are dropped after that, so the AG32 queues do not overrun and capture goes on. |
 | AG32 stops answering, or reports a new `boot_id` | Reset it, `HELLO`, resend the profile; send `EVENT` `AG32_REBOOTED`; end an encrypted connection. |
 | PC lost | End the connection and resume discovery. |
 
@@ -85,7 +86,7 @@ with `DEVICE_INFO`:
 | 3 | AG32 unreachable | No `HELLO` after 3 resets and after programming |
 | 4 | AG32 programming failed | SWD programming failed twice |
 | 5 | Camera fault | No camera ready after 3 AG32 resets (one or two bad cameras are left out of capture, not a fault) |
-| 6 | Capture fault loop | 5 AG32 capture faults within 60 s, or `START_CAPTURE` unacknowledged 3 times in a row |
+| 6 | Capture fault loop | 5 AG32 capture faults within 60 s, or `START_CAPTURE` unacknowledged 3 times in a row. `QUEUE_OVERRUN` is not counted: it means the records did not leave in time, which setup mode cannot help |
 | 7 | No Wi-Fi credentials | Nothing stored |
 
 The fault record in NVS keeps the last code, its time in uptime and boot

@@ -5,6 +5,8 @@
 
 #include <cstdint>
 
+#include "wait_budget.hpp"
+
 struct netbuf;
 struct netconn;
 
@@ -67,8 +69,9 @@ public:
     // Sends one record, a netbuf from netbuf_alloc() trimmed to the record. The
     // caller keeps the netbuf and deletes it afterwards; the Wi-Fi driver holds
     // its own pbuf reference until the frame is on the air. Waits while the
-    // Wi-Fi driver has no free TX buffer, which stalls the receiver and so drops
-    // READY. Returns false when the record was dropped. Receiver task only.
+    // Wi-Fi driver has no free TX buffer, but only as long as WaitBudget allows,
+    // so that the AG32 never overruns its queues. Returns false when the record
+    // was dropped. Receiver task only.
     bool forward(netbuf* record);
 
     // Written by the receiver task; a torn read only skews one report line.
@@ -84,6 +87,7 @@ private:
     ForwardCounters totals {};
 
     // Receiver task only.
+    WaitBudget      wait_budget {};
     esp_aes_context cipher {};
     bool            cipher_ready = false;
     std::uint32_t   cipher_generation = 0U;

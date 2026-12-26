@@ -79,7 +79,7 @@ std::size_t cobs_decode(const std::uint8_t* input, std::size_t bytes, std::uint8
     return write_index;
 }
 
-std::size_t encode_control_frame(const ControlFrame& frame, std::uint8_t* output) {
+std::size_t encode_control_request(const ControlFrame& frame, std::uint8_t* output) {
     if (frame.payload_bytes > CONTROL_MAX_PAYLOAD_BYTES) return 0U;
 
     std::uint8_t decoded[CONTROL_DECODED_MAX_BYTES];
@@ -94,10 +94,12 @@ std::size_t encode_control_frame(const ControlFrame& frame, std::uint8_t* output
 
     write_le16(decoded + crc_offset, crc16_ccitt(decoded, crc_offset));
 
-    std::size_t encoded_bytes = cobs_encode(decoded, crc_offset + CONTROL_CRC_BYTES, output);
+    std::size_t wire_bytes = 0U;
 
-    output[encoded_bytes++] = 0U;
-    return encoded_bytes;
+    output[wire_bytes++] = 0U;
+    wire_bytes += cobs_encode(decoded, crc_offset + CONTROL_CRC_BYTES, output + wire_bytes);
+    output[wire_bytes++] = 0U;
+    return wire_bytes;
 }
 
 std::size_t decode_control_frame(const std::uint8_t* encoded, std::size_t bytes, ControlFrame& frame, std::uint8_t* decoded) {

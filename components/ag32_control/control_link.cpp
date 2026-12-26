@@ -38,14 +38,14 @@ void ControlLink::start() {
 }
 
 bool ControlLink::exchange(ControlFrame& request, std::uint32_t timeout_ms, ControlFrame& reply) {
-    std::uint8_t request_encoded[CONTROL_ENCODED_MAX_BYTES + 1U];
+    std::uint8_t request_encoded[CONTROL_REQUEST_MAX_BYTES];
     std::uint8_t encoded[CONTROL_ENCODED_MAX_BYTES + 1U];
 
     // Transaction 0 belongs to unsolicited frames.
     if (this->transaction == 0U) this->transaction = 1U;
     request.transaction = this->transaction++;
 
-    const std::size_t request_bytes = encode_control_frame(request, request_encoded);
+    const std::size_t request_bytes = encode_control_request(request, request_encoded);
 
     ESP_ERROR_CHECK(request_bytes != 0U ? ESP_OK : ESP_ERR_INVALID_SIZE);
 

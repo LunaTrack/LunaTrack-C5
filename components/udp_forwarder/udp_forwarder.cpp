@@ -27,11 +27,6 @@ struct ForwardDestination {
 
 namespace {
 
-// While the Wi-Fi driver has no free TX buffer, retry every tick (1 ms) for up
-// to 100 ms. The receiver task waits meanwhile, its buffers run out and READY
-// drops, so the AG32 holds the next records instead of losing them.
-constexpr std::uint32_t MAX_SEND_RETRIES = 100U;
-
 // DATA_RECORD.md: bytes 14 to the end (CRC and payload) are encrypted; flag bit
 // 0 at byte 6 marks it; stream at 3, epoch at 4, sequence at 8.
 constexpr std::size_t   ENCRYPTED_OFFSET = 14U;
@@ -184,7 +179,7 @@ bool UdpForwarder::forward(netbuf* record) {
     std::uint32_t       encrypted_for = 0U;
     bool                encrypted = false;
 
-    for (std::uint32_t attempt = 0U;; attempt++) {
+    while (true) {
         const ForwardDestination target = read_destination();
 
         if (!target.active) {
@@ -222,7 +217,9 @@ bool UdpForwarder::forward(netbuf* record) {
         // so a retry starts from the record again.
         pbuf_remove_header(packet, (std::size_t) (payload - static_cast<std::uint8_t*>(packet->payload)));
 
-        if (result != ERR_MEM || attempt >= MAX_SEND_RETRIES) {
+        // ERR_MEM: the Wi-Fi driver has no free TX buffer. A short stall is waited
+        // out, one tick (1 ms) at a time; a longer one loses records.
+        if (result != ERR_MEM || !this->wait_budget.take(xTaskGetTickCount())) {
             this->totals.dropped++;
             return false;
         }

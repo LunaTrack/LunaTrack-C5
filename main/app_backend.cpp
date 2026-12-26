@@ -497,7 +497,7 @@ void AppBackend::diag_action(const std::uint8_t* args, std::size_t args_bytes, c
 std::uint32_t AppBackend::congestion_events() {
     const c5::ForwardCounters forward = this->forwarder->counters();
 
-    return forward.retries + forward.dropped + this->receiver->ready_low_events();
+    return forward.retries + forward.dropped + this->receiver->unbuffered_records() + this->receiver->ready_low_events();
 }
 
 std::size_t AppBackend::update_status(std::uint8_t* out, std::size_t capacity) {
@@ -1055,7 +1055,7 @@ std::size_t AppBackend::status(std::uint8_t data_flags, std::uint8_t* out, std::
     write_le16(out + 1, epoch);
     out[3] = data_flags;
     write_le32(out + 4, forward.forwarded);
-    write_le32(out + 8, forward.dropped);
+    write_le32(out + 8, forward.dropped + this->receiver->unbuffered_records());
     write_le32(out + 12, forward.retries);
     write_le32(out + 16, this->receiver->ready_low_events());
     write_le32(out + 20, link.timeouts + link.bad_frames);
