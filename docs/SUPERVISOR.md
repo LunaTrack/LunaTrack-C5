@@ -70,7 +70,7 @@ Recoverable faults are handled in `RUN` without leaving it:
 | Fault | Handling |
 | --- | --- |
 | A single panic or watchdog reset | Restart; counted by the crash-loop check. |
-| Wi-Fi disconnect | Reconnect in the background; the PC reconnects with `PROBE`. |
+| Wi-Fi disconnect | Reconnect in the background, with a pause of 5 s before each try once the access point has refused 2; the PC reconnects with `PROBE`. A router that restarts refuses stations for a while, so refusals after the first address are never a fault. |
 | AG32 capture `FAULT` | Send `RESTART_CAPTURE` if a PC is streaming, otherwise leave it latched until the next `START_CAPTURE`. |
 | Wi-Fi too slow, or stalled | Records wait for a free TX buffer for 10 ms at most and are dropped after that, so the AG32 queues do not overrun and capture goes on. |
 | AG32 stops answering, or reports a new `boot_id` | Reset it, `HELLO`, resend the profile; send `EVENT` `AG32_REBOOTED`; end an encrypted connection. |
@@ -82,7 +82,7 @@ with `DEVICE_INFO`:
 | Code | Fault | Condition |
 | ---: | --- | --- |
 | 1 | Crash loop | 3 boots in a row without 60 s of healthy `RUN` |
-| 2 | Wi-Fi station failure | No address 120 s after starting with stored credentials, or 3 authentication failures in a row. A `WIFI_BAND` change at runtime is not a fault: without an address within 30 s the previous band comes back |
+| 2 | Wi-Fi station failure | No address 120 s after starting with stored credentials, or 3 authentication failures before the first address. A `WIFI_BAND` change at runtime is not a fault: without an address within 30 s the previous band comes back |
 | 3 | AG32 unreachable | No `HELLO` after 3 resets and after programming |
 | 4 | AG32 programming failed | SWD programming failed twice |
 | 5 | Camera fault | No camera ready after 3 AG32 resets (one or two bad cameras are left out of capture, not a fault) |

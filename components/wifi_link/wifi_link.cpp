@@ -5,6 +5,7 @@
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_netif.h>
+#include <esp_timer.h>
 #include <esp_wifi.h>
 #include <nvs_flash.h>
 
@@ -67,9 +68,17 @@ constexpr std::size_t   SCAN_LIMIT = 32U;
 constexpr std::uint32_t TEST_TIMEOUT_MS = 20000U;
 constexpr std::uint32_t TEST_POLL_MS = 100U;
 
-// Longer than a scan of both bands plus a failed association, each of which
+// A router that restarts refuses stations for a while. One refusal is common
+// (the access point still holds the last connection), so the station tries again
+// at once; from the second one on it pauses before each try.
+constexpr std::uint32_t REFUSALS_BEFORE_PAUSE = 2U;
+constexpr std::uint64_t RETRY_PAUSE_US = 5ULL * 1000 * 1000;
+
+esp_timer_handle_t retry_timer = nullptr;
+
+// Longer than the pause, a scan of both bands and a failed association, which
 // ends in a disconnect event.
-constexpr std::int64_t SILENT_LIMIT_US = 15LL * 1000 * 1000;
+constexpr std::int64_t SILENT_LIMIT_US = 20LL * 1000 * 1000;
 
 bool is_auth_failure(std::uint8_t reason) {
     return reason == WIFI_REASON_AUTH_FAIL || reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT
@@ -146,8 +155,20 @@ void on_wifi_event(void*, esp_event_base_t base, std::int32_t id, void* data) {
             return;
         }
 
+        std::uint32_t refusals = 0U;
+
         if (is_auth_failure(event->reason) && !auth_failures_paused.load(std::memory_order_relaxed))
-            failed_authentications.fetch_add(1U, std::memory_order_relaxed);
+            refusals = failed_authentications.fetch_add(1U, std::memory_order_relaxed) + 1U;
+
+        if (refusals >= REFUSALS_BEFORE_PAUSE && esp_timer_start_once(retry_timer, RETRY_PAUSE_US) == ESP_OK) {
+            ESP_LOGW(TAG,
+                     "disconnected (reason %u), refused %u times, reconnecting in %u s",
+                     (unsigned) event->reason,
+                     (unsigned) refusals,
+                     (unsigned) (RETRY_PAUSE_US / 1000000U));
+            return;
+        }
+
         ESP_LOGW(TAG, "disconnected (reason %u), reconnecting", (unsigned) event->reason);
         esp_wifi_connect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
@@ -169,6 +190,10 @@ void on_wifi_event(void*, esp_event_base_t base, std::int32_t id, void* data) {
         access_point_joined.store(joined, std::memory_order_relaxed);
         ESP_LOGI(TAG, "station left the access point (%u joined)", (unsigned) joined);
     }
+}
+
+void retry_connection(void*) {
+    if (station_address.load(std::memory_order_relaxed) == 0U) esp_wifi_connect();
 }
 
 // The driver, the network interfaces and the event handlers, shared by RUN and
@@ -346,6 +371,13 @@ void test_task(void*) {
 
 void WifiLink::start(const WifiSettings& settings) {
     setup_mode.store(false, std::memory_order_relaxed);
+
+    esp_timer_create_args_t retry = {};
+
+    retry.callback = retry_connection;
+    retry.name = "wifi_retry";
+    ESP_ERROR_CHECK(esp_timer_create(&retry, &retry_timer));
+
     ESP_ERROR_CHECK(init_driver(false));
 
     wifi_config_t config = {};
@@ -557,6 +589,9 @@ bool WifiLink::set_band(WifiBand band) {
         ESP_LOGE(TAG, "switching the band failed: %s", esp_err_to_name(result));
         return false;
     }
+
+    // A retry that waits belongs to the old band.
+    esp_timer_stop(retry_timer);
 
     // The disconnect event comes later; until then connected() must not vouch
     // for the new band with the old address.

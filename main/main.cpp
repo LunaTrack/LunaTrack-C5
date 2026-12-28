@@ -905,14 +905,15 @@ extern "C" void app_main() {
             ESP_LOGI(TAG, "healthy run: boot counter cleared");
         }
 
-        // Only the first connection has a deadline: a router that goes away
-        // later is waited for, as the station reconnects by itself.
+        // Only the first connection can fail for good. A router that goes away
+        // later is waited for, as the station reconnects by itself; while it
+        // restarts it also refuses stations, which looks like a wrong password.
         if (station_up) station_ever_up = true;
         if (!station_ever_up && now_us - station_started_us >= STATION_TIMEOUT_US) {
             ESP_LOGE(TAG, "no station address 120 s after the start");
             record_fault(FAULT_STATION);
         }
-        if (wifi.auth_failures() >= AUTH_FAILURES_LIMIT) {
+        if (!station_ever_up && wifi.auth_failures() >= AUTH_FAILURES_LIMIT) {
             ESP_LOGE(TAG, "%u authentication failures in a row", (unsigned) wifi.auth_failures());
             record_fault(FAULT_STATION);
         }
