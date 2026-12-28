@@ -1442,7 +1442,10 @@ void Ag32Manager::save_profile(const std::uint8_t* entries,
         }
     }
 
-    this->store->save_capture(this->profile, saved);
+    if (!this->store->save_capture(this->profile, saved)) {
+        result = c5::CommandResult::nack(c5::REASON_FAILED, 0xFFU, "cannot write the flash");
+        return;
+    }
     ESP_LOGI(TAG, "capture profile saved: %u entries", (unsigned) saved);
 
     result = c5::CommandResult {};

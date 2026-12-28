@@ -304,9 +304,12 @@ void generate_device_key(char (&key)[c5::DEVICE_KEY_MAX_BYTES + 1U]) {
     bootloader_random_enable();
     c5::device_key::generate(key);
     bootloader_random_disable();
-    store.save_device_key(key);
 
-    ESP_LOGW(TAG, "no device key: generated and saved a new one, printed once on the console");
+    if (store.save_device_key(key)) {
+        ESP_LOGW(TAG, "no device key: generated and saved a new one, printed once on the console");
+    } else {
+        ESP_LOGE(TAG, "no device key: the new one could not be saved and is valid only until the restart");
+    }
     std::printf("\n==== Device key (write it on the label; it is also the setup access point password) ====\n"
                 "%s\n"
                 "==========================================================================================\n\n",

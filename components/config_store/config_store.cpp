@@ -76,11 +76,12 @@ std::size_t load_unnamed_sessions(std::uint32_t handle, StoredSession (&sessions
     return count;
 }
 
-void write_blob(std::uint32_t handle, const char* key, const void* source, std::size_t bytes) {
+bool write_blob(std::uint32_t handle, const char* key, const void* source, std::size_t bytes) {
     esp_err_t result = nvs_set_blob(as_nvs(handle), key, source, bytes);
 
     if (result == ESP_OK) result = nvs_commit(as_nvs(handle));
     if (result != ESP_OK) ESP_LOGE(TAG, "writing %s failed: %s", key, esp_err_to_name(result));
+    return result == ESP_OK;
 }
 
 bool read_string(std::uint32_t handle, const char* key, char* target, std::size_t capacity) {
@@ -93,17 +94,23 @@ bool read_string(std::uint32_t handle, const char* key, char* target, std::size_
     return target[0] != '\0';
 }
 
-void write_string(std::uint32_t handle, const char* key, const char* value) {
+bool write_string(std::uint32_t handle, const char* key, const char* value) {
     esp_err_t result = nvs_set_str(as_nvs(handle), key, value);
 
     if (result == ESP_OK) result = nvs_commit(as_nvs(handle));
     if (result != ESP_OK) ESP_LOGE(TAG, "writing %s failed: %s", key, esp_err_to_name(result));
+    return result == ESP_OK;
 }
 
-void erase_key(std::uint32_t handle, const char* key) {
-    const esp_err_t result = nvs_erase_key(as_nvs(handle), key);
+// A key that is not there counts as erased.
+bool erase_key(std::uint32_t handle, const char* key) {
+    esp_err_t result = nvs_erase_key(as_nvs(handle), key);
 
-    if (result != ESP_OK && result != ESP_ERR_NVS_NOT_FOUND) ESP_LOGE(TAG, "erasing %s failed: %s", key, esp_err_to_name(result));
+    if (result == ESP_ERR_NVS_NOT_FOUND) return true;
+
+    if (result == ESP_OK) result = nvs_commit(as_nvs(handle));
+    if (result != ESP_OK) ESP_LOGE(TAG, "erasing %s failed: %s", key, esp_err_to_name(result));
+    return result == ESP_OK;
 }
 
 } // namespace
@@ -132,9 +139,8 @@ bool ConfigStore::load_wifi(char (&ssid)[WIFI_SSID_MAX_BYTES + 1U], char (&passw
     return true;
 }
 
-void ConfigStore::save_wifi(const char* ssid, const char* password) {
-    write_string(this->handle, KEY_WIFI_SSID, ssid);
-    write_string(this->handle, KEY_WIFI_PASSWORD, password);
+bool ConfigStore::save_wifi(const char* ssid, const char* password) {
+    return write_string(this->handle, KEY_WIFI_SSID, ssid) && write_string(this->handle, KEY_WIFI_PASSWORD, password);
 }
 
 bool ConfigStore::load_device_key(char (&key)[DEVICE_KEY_MAX_BYTES + 1U]) {
@@ -152,8 +158,8 @@ bool ConfigStore::load_device_key(char (&key)[DEVICE_KEY_MAX_BYTES + 1U]) {
     return true;
 }
 
-void ConfigStore::save_device_key(const char* key) {
-    write_string(this->handle, KEY_DEVICE_KEY, key);
+bool ConfigStore::save_device_key(const char* key) {
+    return write_string(this->handle, KEY_DEVICE_KEY, key);
 }
 
 DeviceSettings ConfigStore::load_device() {
@@ -170,10 +176,10 @@ DeviceSettings ConfigStore::load_device() {
     return stored.value;
 }
 
-void ConfigStore::save_device(const DeviceSettings& settings) {
+bool ConfigStore::save_device(const DeviceSettings& settings) {
     const Versioned<DeviceSettings> stored { DEVICE_LAYOUT, settings };
 
-    write_blob(this->handle, KEY_DEVICE, &stored, sizeof(stored));
+    return write_blob(this->handle, KEY_DEVICE, &stored, sizeof(stored));
 }
 
 std::size_t ConfigStore::load_sessions(StoredSession (&sessions)[MAX_SESSIONS]) {
@@ -196,7 +202,7 @@ std::size_t ConfigStore::load_sessions(StoredSession (&sessions)[MAX_SESSIONS]) 
     return count;
 }
 
-void ConfigStore::save_sessions(const StoredSession* sessions, std::size_t count) {
+bool ConfigStore::save_sessions(const StoredSession* sessions, std::size_t count) {
     struct Table {
         std::uint8_t  count;
         StoredSession sessions[MAX_SESSIONS];
@@ -206,7 +212,7 @@ void ConfigStore::save_sessions(const StoredSession* sessions, std::size_t count
     stored.layout = SESSIONS_LAYOUT;
     stored.value.count = (std::uint8_t) (count <= MAX_SESSIONS ? count : MAX_SESSIONS);
     for (std::size_t index = 0U; index < stored.value.count; index++) stored.value.sessions[index] = sessions[index];
-    write_blob(this->handle, KEY_SESSIONS, &stored, sizeof(stored));
+    return write_blob(this->handle, KEY_SESSIONS, &stored, sizeof(stored));
 }
 
 std::size_t ConfigStore::load_capture(CaptureEntry (&entries)[MAX_CAPTURE_ENTRIES]) {
@@ -223,18 +229,17 @@ std::size_t ConfigStore::load_capture(CaptureEntry (&entries)[MAX_CAPTURE_ENTRIE
     return count;
 }
 
-void ConfigStore::save_capture(const CaptureEntry* entries, std::size_t count) {
+bool ConfigStore::save_capture(const CaptureEntry* entries, std::size_t count) {
     std::uint8_t buffer[1U + MAX_CAPTURE_ENTRIES * sizeof(CaptureEntry)];
 
     if (count > MAX_CAPTURE_ENTRIES) count = MAX_CAPTURE_ENTRIES;
     buffer[0] = CAPTURE_LAYOUT;
     std::memcpy(buffer + 1, entries, count * sizeof(CaptureEntry));
-    write_blob(this->handle, KEY_CAPTURE, buffer, 1U + count * sizeof(CaptureEntry));
+    return write_blob(this->handle, KEY_CAPTURE, buffer, 1U + count * sizeof(CaptureEntry));
 }
 
-void ConfigStore::erase_capture() {
-    erase_key(this->handle, KEY_CAPTURE);
-    nvs_commit(as_nvs(this->handle));
+bool ConfigStore::erase_capture() {
+    return erase_key(this->handle, KEY_CAPTURE);
 }
 
 FaultRecord ConfigStore::load_fault() {
@@ -244,10 +249,10 @@ FaultRecord ConfigStore::load_fault() {
     return stored.value;
 }
 
-void ConfigStore::save_fault(const FaultRecord& record) {
+bool ConfigStore::save_fault(const FaultRecord& record) {
     const Versioned<FaultRecord> stored { FAULT_LAYOUT, record };
 
-    write_blob(this->handle, KEY_FAULT, &stored, sizeof(stored));
+    return write_blob(this->handle, KEY_FAULT, &stored, sizeof(stored));
 }
 
 UpdateRecord ConfigStore::load_update() {
@@ -258,18 +263,22 @@ UpdateRecord ConfigStore::load_update() {
     return stored.value;
 }
 
-void ConfigStore::save_update(const UpdateRecord& record) {
+bool ConfigStore::save_update(const UpdateRecord& record) {
     const Versioned<UpdateRecord> stored { UPDATE_LAYOUT, record };
 
-    write_blob(this->handle, KEY_UPDATE, &stored, sizeof(stored));
+    return write_blob(this->handle, KEY_UPDATE, &stored, sizeof(stored));
 }
 
-void ConfigStore::factory_reset() {
+bool ConfigStore::factory_reset() {
     const char* const keys[] = { KEY_WIFI_SSID, KEY_WIFI_PASSWORD, KEY_DEVICE, KEY_SESSIONS, KEY_CAPTURE, KEY_FAULT };
 
-    for (const char* key : keys) erase_key(this->handle, key);
-    nvs_commit(as_nvs(this->handle));
-    ESP_LOGW(TAG, "factory reset: settings, sessions and Wi-Fi credentials erased");
+    bool erased = true;
+
+    // One that fails must not keep the others.
+    for (const char* key : keys) erased = erase_key(this->handle, key) && erased;
+
+    if (erased) ESP_LOGW(TAG, "factory reset: settings, sessions and Wi-Fi credentials erased");
+    return erased;
 }
 
 } // namespace c5

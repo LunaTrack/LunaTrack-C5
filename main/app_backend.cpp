@@ -728,7 +728,10 @@ void AppBackend::configure_save(const std::uint8_t* entries,
         }
     }
 
-    this->store->save_device(saved);
+    if (!this->store->save_device(saved)) {
+        result = c5::CommandResult::nack(c5::REASON_FAILED, 0xFFU, "cannot write the flash");
+        return;
+    }
     ESP_LOGI(TAG, "device settings saved");
 
     result = c5::CommandResult {};

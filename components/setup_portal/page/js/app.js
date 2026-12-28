@@ -76,6 +76,13 @@ const App = (() => {
         return status && status.ap_ssid_next ? status.ap_ssid_next : apName();
     }
 
+    // The words for an error the device answered with.
+    function errorText(error) {
+        if (error === 'flash error') return 'Couldn\'t write to the device\'s storage. Try again.';
+
+        return error || 'The device answered with an error.';
+    }
+
     // Resolves with the parsed JSON, and rejects with { message, net }. net means
     // the device could not be reached at all. quiet keeps the banner out of it, for
     // calls that expect the radio to move underneath them.
@@ -104,7 +111,7 @@ const App = (() => {
             // Handled below, as a response without JSON.
         }
 
-        if (!response.ok) throw { message: (json && json.error) || 'The device answered with an error.', net: false, status: response.status };
+        if (!response.ok) throw { message: errorText(json && json.error), net: false, status: response.status };
         if (!json) throw { message: 'The device sent an unreadable answer.', net: false };
         return json;
     }

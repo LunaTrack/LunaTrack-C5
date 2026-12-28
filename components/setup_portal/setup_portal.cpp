@@ -211,6 +211,11 @@ esp_err_t send_bad_request(httpd_req_t* request, const char* text) {
     return send_error(request, "400 Bad Request", text);
 }
 
+// A setting that did not reach the flash; the store logged the cause.
+esp_err_t send_flash_error(httpd_req_t* request) {
+    return send_error(request, "500 Internal Server Error", "flash error");
+}
+
 esp_err_t send_ok(httpd_req_t* request) {
     begin_response(request, nullptr, "application/json");
     httpd_resp_send(request, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
@@ -678,14 +683,15 @@ esp_err_t handle_wifi_post(httpd_req_t* request) {
 
     if (!read_tx_power(body, device.wifi_tx_power_dbm)) return send_bad_request(request, "invalid transmit power");
 
-    portal.store->save_wifi(settings.ssid, settings.password);
-
     device.wifi_band = band;
 
     // The saved power may be above the limit of the band chosen now.
     device.wifi_tx_power_dbm = std::min(device.wifi_tx_power_dbm, tx_power_limit_dbm(band));
 
-    portal.store->save_device(device);
+    // Without a restart, so the page can show the error and save again.
+    if (!portal.store->save_wifi(settings.ssid, settings.password) || !portal.store->save_device(device)) {
+        return send_flash_error(request);
+    }
 
     ESP_LOGI(TAG, "Wi-Fi settings saved (SSID %s, band %u)", settings.ssid, (unsigned) band);
 
@@ -769,7 +775,7 @@ esp_err_t handle_device_post(httpd_req_t* request) {
         if (byte < 0x20U || byte > 0x7EU) return send_bad_request(request, "invalid name");
     }
 
-    portal.store->save_device(device);
+    if (!portal.store->save_device(device)) return send_flash_error(request);
 
     ESP_LOGI(TAG, "device name set to \"%s\"", effective_name(device));
 
@@ -816,8 +822,10 @@ esp_err_t handle_key_post(httpd_req_t* request) {
     Wiper wiper(key, sizeof key);
 
     device_key::generate(key);
-    portal.store->save_device_key(key);
-    portal.store->save_sessions(nullptr, 0U);
+
+    // The sessions first: a new key must never leave an old session valid. If
+    // the key then fails, the old one stays and the PCs pair with it again.
+    if (!portal.store->save_sessions(nullptr, 0U) || !portal.store->save_device_key(key)) return send_flash_error(request);
 
     ESP_LOGI(TAG, "device key regenerated, every session revoked");
 
@@ -874,7 +882,8 @@ esp_err_t handle_sessions_remove_post(httpd_req_t* request) {
     std::size_t length = 0U;
 
     if (get_field(body, "all", all, sizeof all, length) == Field::OK && std::strcmp(all, "1") == 0) {
-        portal.store->save_sessions(nullptr, 0U);
+        if (!portal.store->save_sessions(nullptr, 0U)) return send_flash_error(request);
+
         ESP_LOGI(TAG, "every session removed");
         return send_ok(request);
     }
@@ -906,7 +915,8 @@ esp_err_t handle_sessions_remove_post(httpd_req_t* request) {
 
     // An unknown id is not an error, and needs no flash write.
     if (kept != count) {
-        portal.store->save_sessions(sessions, kept);
+        if (!portal.store->save_sessions(sessions, kept)) return send_flash_error(request);
+
         ESP_LOGI(TAG, "session removed, %u left", (unsigned) kept);
     }
 
@@ -919,7 +929,8 @@ esp_err_t handle_capture_reset_post(httpd_req_t* request) {
     if (!read_body(request, body)) return ESP_OK;
     if (!is_confirmed(body, "reset")) return send_bad_request(request, "confirmation required");
 
-    portal.store->erase_capture();
+    if (!portal.store->erase_capture()) return send_flash_error(request);
+
     ESP_LOGI(TAG, "saved capture settings erased");
 
     return send_ok(request);
@@ -1324,11 +1335,11 @@ esp_err_t handle_factory_reset_post(httpd_req_t* request) {
     if (!read_body(request, body)) return ESP_OK;
     if (!is_confirmed(body, "reset")) return send_bad_request(request, "confirmation required");
 
-    send_ok(request);
-
     ESP_LOGW(TAG, "factory reset on request");
 
-    portal.store->factory_reset();
+    if (!portal.store->factory_reset()) return send_flash_error(request);
+
+    send_ok(request);
     portal.backend->restart();
     return ESP_OK;
 }
