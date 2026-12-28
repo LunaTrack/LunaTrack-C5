@@ -1,103 +1,126 @@
-# ESP32-C5 Firmware
+# LunaTrack C5 firmware
 
-ESP-IDF 6.0 firmware for the ESP32-C5 on the LunaTrack main PCB. It will own the
-PC reliable-UDP control endpoint, UART forwarding to the AG32, SPI Slave HD QIO
-receive-buffer ownership and UDP forwarding.
+Firmware for the ESP32-C5 on the LunaTrack main board. It sends the camera data from the AG32 chip to the PC over Wi-Fi, and it sets up, updates and watches over the tracker.
 
-## Layout
-
-| Path | Contents |
+| Repository | What it is |
 |---|---|
-| `main/` | Production app (a skeleton for now) |
-| `components/board` | Pin assignment (`board_pins.hpp`) |
-| `components/spi_receiver` | SPI2 half-duplex QIO slave; READY driven from the SPI receive interrupt; `netbuf_alloc()` receive buffers |
-| `components/udp_forwarder` | Zero-copy `netconn_sendto()` data path to the PC; control v2 `DISCOVERY` |
-| `components/wifi_link` | 5 GHz Wi-Fi station |
-| `components/ag32_control` | AG32 control v1 on UART1: COBS / CRC-16 codec and the request/reply link |
-| `test_apps/hw_test` | Board bring-up hw-test (stages 5 to 7), its own ESP-IDF project |
-| `docs/SUPERVISOR.md` | Production specification: boot sequence, fault policy, setup mode, status LED, device key provisioning |
+| **This one** | Firmware of the ESP32-C5 |
+| [LunaTrack-HDL](https://github.com/LunaTrack/LunaTrack-HDL) | Boards, FPGA logic, AG32 firmware, and the protocol all parts share |
+| [LunaTrack-App](https://github.com/LunaTrack/LunaTrack-App) | PC app: tracking models, calibration, output to VRCFaceTracking |
 
-The production protocols are specified in the hdl repo:
-`protocol/v2/CONTROL_UDP.md` (PC control), `protocol/v2/CONFIG_PARAMS.md`,
-`protocol/uart/CONTROL_UART.md` (AG32 link) and `docs/FIRMWARE_UPDATE.md`; the
-plan is `docs/PRODUCTION_FIRMWARE_PLAN.md` there.
+> [!CAUTION]
+> LunaTrack lights up your eyes with infrared LEDs. Read the [safety notice](https://github.com/LunaTrack/LunaTrack-App/blob/main/SAFETY.md) before you wear it. A board built exactly from the published schematic must not be worn before its LED circuit is changed.
 
-Both apps take the Wi-Fi credentials from `components/wifi_link/secrets.hpp`,
-which is git-ignored: copy `components/wifi_link/secrets.hpp.example` next to it
-and fill it in. The build stops with a message while it is missing.
+## What it does
 
-Each app has its own `sdkconfig.defaults`; `sdkconfig` is generated from it and
-git-ignored, so delete `sdkconfig` and rebuild after changing the defaults.
+- **Data:** receives the compressed pictures over four-lane SPI and forwards them to the PC over UDP.
+- **Control:** the PC pairs with the device key. Control packets are authenticated, and the camera data is encrypted when the PC asks for it.
+- **AG32:** carries the matching AG32 firmware and FPGA image, and programs them over SWD when the chip has others.
+- **Update:** takes one image for both chips over Wi-Fi, and goes back to the old one if the new one fails its self-test.
+- **Faults:** recovers by itself where it can. Otherwise it opens a setup page and shows the fault there.
 
-```
+## Build and flash
+
+You need ESP-IDF 6.0 and the AG32 images, which `scripts/ag32_release.sh` in the [hardware repository](https://github.com/LunaTrack/LunaTrack-HDL#build) builds.
+
+```sh
+export AG32_RELEASE_DIR=<hardware repository>/build/ag32_release
 idf.py build
 idf.py -p <port> flash monitor
 ```
 
-Pins (`components/board/board_pins.hpp`): SPI IO0..IO3 GPIO7, 2, 5, 4, SCK GPIO6,
-CSN GPIO10; READY GPIO8; UART1 RX GPIO23, TX GPIO24. GPIO0, GPIO1 (AG32 SWD) and
-GPIO9 (AG32 reset) are never driven.
+- The build stops if `AG32_RELEASE_DIR` is not set or its images don't match their manifest.
+- On the first start the C5 programs the AG32. The status LED pulses purple meanwhile.
+- `sdkconfig` is generated. After a change in `sdkconfig.defaults`, delete it and build again.
 
-## hw-test (`test_apps/hw_test`)
+> [!WARNING]
+> `components/wifi_link/secrets.hpp` is an optional file for development with your Wi-Fi password and device key. **Never share a firmware image that was built while this file existed:** both can be read from it.
 
-Board bring-up stages 5 to 7 (see `docs/HW_TEST_BRINGUP.md` in the hdl
-repo). Build and flash it from its own directory:
+## First start
 
-```
+1. Without a device key, the C5 makes one and prints it on the USB console. **Write it down:** it pairs the PC, and it is the password of the setup Wi-Fi.
+2. Without Wi-Fi settings, it opens the access point `LunaTrack-XXXX-Setup`. Join it with the device key.
+3. Open `http://lunatrack.local` or `http://192.168.4.1` and enter your Wi-Fi.
+4. The C5 restarts and joins your network, and the app finds it there.
+
+To open the setup page later, hold the BOOT button (SW3) for 3 seconds while the tracker runs.
+
+Instead of steps 1 to 3, `python tools/provision.py --port <port> --wifi-ssid <name>` writes a new key and your Wi-Fi from the PC. Run it in an ESP-IDF shell. It erases the stored settings, the paired PCs and the saved capture profile.
+
+### Status LED
+
+| LED | Meaning |
+|---|---|
+| Blue, steady | Starting |
+| Blue, blinking | Connecting to Wi-Fi |
+| Green, breathing | Ready, no PC connected |
+| Green, steady | Streaming to the PC |
+| Amber, pulsing | Setup page is open |
+| Purple, pulsing | Updating, or programming the AG32. **Do not unplug it.** |
+| Purple, breathing | Testing a new firmware |
+| Red, blinking | Setup mode could not start. The number of flashes is the [fault code](docs/SUPERVISOR.md#faults). |
+
+## Repository
+
+| Folder | Contents |
+|---|---|
+| `main/` | The app: start-up, faults, and the link between the parts below |
+| `components/spi_receiver`, `udp_forwarder` | Camera data from the AG32 to the PC, without copying it |
+| `components/control_server` | Control connection with the PC |
+| `components/ag32_control` | Control connection with the AG32 (UART) |
+| `components/ag32_images`, `swd_programmer` | AG32 images, and programming them over SWD |
+| `components/ota_update` | Firmware update |
+| `components/wifi_link`, `setup_portal` | Wi-Fi, and the setup page |
+| `components/config_store`, `device_key` | Stored settings, and the device key |
+| `components/log_ring`, `diag_log` | Logs of both chips |
+| `components/status_led`, `board` | Status LED, and the pins |
+| `test_apps/hw_test/` | Separate firmware for testing a new board |
+| `tools/` | Tools for the PC |
+
+### Pins
+
+| Signal | GPIO |
+|---|---|
+| SPI IO0 to IO3, SCK, CSN | 7, 2, 5, 4, 6, 10 |
+| READY to the AG32 | 8 |
+| UART RX, TX | 23, 24 |
+| AG32 SWDIO, SWCLK, reset | 0, 1, 9 |
+| Status LED, BOOT button | 25, 28 |
+
+The C5 only drives SWDIO, SWCLK and the reset while it programs or resets the AG32, so a debug probe on J1 can use them. Ten seconds after the probe goes quiet, the C5 programs its own images back if the probe left others.
+
+## Tools
+
+| Command | What it does |
+|---|---|
+| `python tools/provision.py` | Writes the device key and Wi-Fi settings to a board |
+| `python tools/fv2ctl.py` | Controls the tracker from the command line, without the app. Needs the `cryptography` package. |
+| `node tools/setup_mock.mjs` | Shows the setup page in a browser, without a tracker |
+
+## Testing a new board
+
+`test_apps/hw_test` checks a new board step by step. The steps and their expected results are in [HW_TEST_BRINGUP.md](https://github.com/LunaTrack/LunaTrack-HDL/blob/main/docs/HW_TEST_BRINGUP.md) of the hardware repository; this app covers stages 5 to 7.
+
+```sh
+cp components/wifi_link/secrets.hpp.example components/wifi_link/secrets.hpp   # then enter your Wi-Fi (5 GHz)
 cd test_apps/hw_test
 idf.py build
 idf.py -p <port> flash monitor
 ```
 
-### Stage 5: the AG32 link
+| Stage | Checks | On the PC |
+|---:|---|---|
+| 5 | Data and control between AG32 and C5 | Nothing, the report is on the console |
+| 6 | Wi-Fi to the PC | `python test_apps/hw_test/tools/stage6_receiver.py` |
+| 7 | Pictures of all three cameras | `crates/hw-test-receiver` in the app's repository |
 
-The firmware receives AG32 records over SPI2 half-duplex QIO, checks each one
-(length, header, CRC-32, sequence, test payload pattern), sends HELLO and STATUS
-control requests to the AG32 over UART1 at 921600 baud, and prints a report
-every second on UART0 and USB Serial/JTAG. Every ten seconds it holds READY low
-for one report period and checks that the AG32 stops sending.
+`python test_apps/hw_test/tools/configure.py <c5-address> get 0xff:0` reads the camera settings, and `set` changes them. After you stop the receiver of stage 7, reset the AG32 before the next run. Delete `secrets.hpp` when you are done.
 
-### Stage 6: Wi-Fi to the PC
+## Documentation
 
-The C5 joins a 5 GHz access point (station, power save off). While no PC
-streams it broadcasts the control v2 `DISCOVERY` every second on UDP port 47530
-and checks records itself as in stage 5. `test_apps/hw_test/tools/stage6_receiver.py`
-(Python 3, standard library) finds it, sends the hw-test `STREAM` request to
-port 47531 every second and checks every record the C5 forwards (length,
-header, CRC-32, sequence, pattern):
+- [SUPERVISOR.md](docs/SUPERVISOR.md): start-up, faults, setup page and its API, status LED, device key
+- [Protocol and firmware update](https://github.com/LunaTrack/LunaTrack-HDL#documentation), in the hardware repository
 
-```
-python test_apps/hw_test/tools/stage6_receiver.py
-```
+## Licence
 
-Records go from the SPI DMA buffer to the Wi-Fi driver without a copy: each
-receive buffer is a `netbuf_alloc()` payload, sent with `netconn_sendto()`
-(`components/udp_forwarder/udp_forwarder.hpp`). The `STREAM` request
-(`test_apps/hw_test/main/stream_server.hpp`) stands in for the v2 handshake and
-session control, which the hw-test does not implement.
-
-### Stage 7: camera capture end to end
-
-A `STREAM` request with command 2 also has the C5 start the AG32 camera
-capture (`START_CAPTURE` over UART1) and stop it when the stream ends; a
-capture that faults gets `RESTART_CAPTURE`. The PC side is
-`crates/hw-test-receiver` in the PC repo, which decodes the three camera
-streams and saves frames as PNG. `stage6_receiver.py` keeps using command 1,
-which forwards the AG32's synthetic records without starting a capture.
-
-Stopping the PC receiver faults the AG32 (the stage 5 checker blocks READY),
-so the next run needs an AG32 reset.
-
-### AG32 production firmware
-
-The hw-test speaks UART control v2 (`protocol/uart/CONTROL_UART.md` in
-the hdl repo), so it works with the AG32 production firmware (`pio run -e
-debug`) as well as the AG32 hw-test. The console prints the AG32's log lines
-(`AG32 I 1234: ...`) and events as they arrive. `tools/configure.py` sends the
-camera parameters of `protocol/v2/CONFIG_PARAMS.md` through the C5 (hw-test
-`STREAM` command 3):
-
-```
-python tools/configure.py <c5-address> get 0xff:0
-python tools/configure.py <c5-address> set flip_x:2=1 led_duty:2=200
-```
+[Apache License 2.0](LICENSE). [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists what comes from others.
