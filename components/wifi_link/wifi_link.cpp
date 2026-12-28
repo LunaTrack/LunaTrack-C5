@@ -68,10 +68,11 @@ constexpr std::size_t   SCAN_LIMIT = 32U;
 constexpr std::uint32_t TEST_TIMEOUT_MS = 20000U;
 constexpr std::uint32_t TEST_POLL_MS = 100U;
 
-// A router that restarts refuses stations for a while. One refusal is common
-// (the access point still holds the last connection), so the station tries again
-// at once; from the second one on it pauses before each try.
-constexpr std::uint32_t REFUSALS_BEFORE_PAUSE = 2U;
+// A router that restarts refuses stations for a while. One or two refusals can
+// also come at a power-on, probably while the access point still holds the last
+// connection, so the station tries again at once; from the third one on it
+// pauses before each try.
+constexpr std::uint32_t REFUSALS_BEFORE_PAUSE = 3U;
 constexpr std::uint64_t RETRY_PAUSE_US = 5ULL * 1000 * 1000;
 
 esp_timer_handle_t retry_timer = nullptr;

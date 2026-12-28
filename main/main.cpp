@@ -74,15 +74,19 @@ constexpr std::uint32_t SETUP_REPORT_TICKS = 300U; // 30 s
 
 // The periodic report: its lines, the longest one, and how often an unchanged
 // line is repeated anyway.
-constexpr std::size_t   REPORT_LINES = 5U;
-constexpr std::size_t   REPORT_LINE_BYTES = 160U;
-constexpr std::int64_t  REPORT_REPEAT_US = 5LL * 60 * 1000 * 1000;
-constexpr std::int64_t  HEALTHY_RUN_US = 60LL * 1000 * 1000;
-constexpr std::int64_t  BUTTON_HOLD_US = 3LL * 1000 * 1000;
-constexpr std::int64_t  STATION_TIMEOUT_US = 120LL * 1000 * 1000;
-constexpr std::int64_t  SETUP_TIMEOUT_US = 10LL * 60 * 1000 * 1000;
-constexpr std::int64_t  SETUP_RESTART_DELAY_US = 500 * 1000;
-constexpr std::uint32_t AUTH_FAILURES_LIMIT = 3U;
+constexpr std::size_t  REPORT_LINES = 5U;
+constexpr std::size_t  REPORT_LINE_BYTES = 160U;
+constexpr std::int64_t REPORT_REPEAT_US = 5LL * 60 * 1000 * 1000;
+constexpr std::int64_t HEALTHY_RUN_US = 60LL * 1000 * 1000;
+constexpr std::int64_t BUTTON_HOLD_US = 3LL * 1000 * 1000;
+constexpr std::int64_t STATION_TIMEOUT_US = 120LL * 1000 * 1000;
+constexpr std::int64_t SETUP_TIMEOUT_US = 10LL * 60 * 1000 * 1000;
+constexpr std::int64_t SETUP_RESTART_DELAY_US = 500 * 1000;
+
+// Refusals before the first address that mean a wrong password. At a power-on a
+// router was seen to refuse the right one twice, probably because it still held
+// the connection from before.
+constexpr std::uint32_t AUTH_FAILURES_LIMIT = 5U;
 
 constexpr std::uint32_t MIN_FLASH_BYTES = 16U * 1024U * 1024U;
 
