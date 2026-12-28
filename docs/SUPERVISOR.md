@@ -254,6 +254,10 @@ EFF large wordlist, each capitalised, concatenated, at most 63 bytes.
 - If NVS holds no key, the firmware generates one with the hardware random
   number generator from the same embedded wordlist and prints it on the USB
   console.
+- In setup mode without stored Wi-Fi credentials, the firmware prints the key
+  on the USB console every 5 s until a device joins the setup access point.
+  This gives nothing away: whoever has the USB port can read the key from the
+  flash too.
 - The setup page can generate a new key.
 
 `components/wifi_link/secrets.hpp` no longer holds credentials for the

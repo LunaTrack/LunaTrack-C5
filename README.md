@@ -38,8 +38,8 @@ idf.py -p <port> flash monitor
 
 ## First start
 
-1. Without a device key, the C5 makes one and prints it on the USB console. **Write it down:** it pairs the PC, and it is the password of the setup Wi-Fi.
-2. Without Wi-Fi settings, it opens the access point `LunaTrack-XXXX-Setup`. Join it with the device key.
+1. Without a device key, the C5 makes one. Without Wi-Fi settings, it prints the key on the USB console every 5 seconds, until a device joins the setup Wi-Fi. **Write it down:** it pairs the PC, and it is the password of the setup Wi-Fi.
+2. It then also opens the access point `LunaTrack-XXXX-Setup`. Join it with the device key.
 3. Open `http://lunatrack.local` or `http://192.168.4.1` and enter your Wi-Fi.
 4. The C5 restarts and joins your network, and the app finds it there.
 
