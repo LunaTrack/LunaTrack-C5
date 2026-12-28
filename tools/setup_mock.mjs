@@ -103,6 +103,16 @@ const SESSION_SETS = {
     none: [],
 };
 
+// The calls that write a setting to flash.
+const SAVES = [
+    'POST /api/wifi',
+    'POST /api/device',
+    'POST /api/key',
+    'POST /api/sessions/remove',
+    'POST /api/capture/reset',
+    'POST /api/factory_reset',
+];
+
 const SAMPLES = { newer: '0.1.1+g7d20e1c.a17f0e55', older: '0.0.9+g41bd7e2.90c3d1ab', same: C5_VERSION };
 
 function initialState() {
@@ -113,6 +123,7 @@ function initialState() {
         test: 'auto',
         firmware: 'ok',
         scan: 'ok',
+        storage: 'ok',
         sessions: [...SESSION_SETS.three],
         key: FIRST_KEY,
         name: DEFAULT_NAME,
@@ -260,6 +271,8 @@ async function handleUpload(request, response) {
 async function handleApi(request, response, url) {
     const route = request.method + ' ' + url.pathname;
 
+    if (state.storage === 'flash' && SAVES.includes(route)) return sendError(response, 500, 'flash error');
+
     switch (route) {
         case 'GET /api/status':
             return sendJson(response, 200, statusJson());
@@ -373,6 +386,7 @@ const CONTROLS = {
     test: { label: 'Wi-Fi test result (auto: a password starting with "wrong" fails)', options: ['auto', 'failed'] },
     scan: { label: 'Network scan', options: ['ok', 'empty', 'failed'] },
     firmware: { label: 'Firmware upload', options: ['ok', 'invalid', 'too-big', 'flash'] },
+    storage: { label: 'Saving settings', options: ['ok', 'flash'] },
     logRecording: { label: 'Saved recording (sets it now)', options: ['none', 'armed', 'stored', 'full', 'recording', 'erasing'] },
     lost: { label: 'Connection', options: ['up', 'lost'] },
 };

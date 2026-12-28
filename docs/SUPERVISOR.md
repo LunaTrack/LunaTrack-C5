@@ -70,10 +70,10 @@ Recoverable faults are handled in `RUN` without leaving it:
 | Fault | Handling |
 | --- | --- |
 | A single panic or watchdog reset | Restart; counted by the crash-loop check. |
-| Wi-Fi disconnect | Reconnect in the background; the PC reconnects with `PROBE`. |
+| Wi-Fi disconnect | Reconnect in the background, with a pause of 5 s before each try once the access point has refused 2; the PC reconnects with `PROBE`. A router that restarts refuses stations for a while, so refusals after the first address are never a fault. |
 | AG32 capture `FAULT` | Send `RESTART_CAPTURE` if a PC is streaming, otherwise leave it latched until the next `START_CAPTURE`. |
 | Wi-Fi too slow, or stalled | Records wait for a free TX buffer for 10 ms at most and are dropped after that, so the AG32 queues do not overrun and capture goes on. |
-| AG32 stops answering, or reports a new `boot_id` | Reset it, `HELLO`, resend the profile; send `EVENT` `AG32_REBOOTED`; end an encrypted connection. |
+| AG32 stops answering, or reports a new `boot_id` | Reset it, `HELLO`, resend the profile; send `EVENT` `AG32_REBOOTED`; end an encrypted connection. The first bring-up of a boot sends the event too, for a PC that connected before it was done. |
 | PC lost | End the connection and resume discovery. |
 
 Unrecoverable faults record their code and enter `SETUP`. The codes are shared
@@ -82,7 +82,7 @@ with `DEVICE_INFO`:
 | Code | Fault | Condition |
 | ---: | --- | --- |
 | 1 | Crash loop | 3 boots in a row without 60 s of healthy `RUN` |
-| 2 | Wi-Fi station failure | No address 120 s after starting with stored credentials, or 3 authentication failures in a row. A `WIFI_BAND` change at runtime is not a fault: without an address within 30 s the previous band comes back |
+| 2 | Wi-Fi station failure | No address 120 s after starting with stored credentials, or 3 authentication failures before the first address. A `WIFI_BAND` change at runtime is not a fault: without an address within 30 s the previous band comes back |
 | 3 | AG32 unreachable | No `HELLO` after 3 resets and after programming |
 | 4 | AG32 programming failed | SWD programming failed twice |
 | 5 | Camera fault | No camera ready after 3 AG32 resets (one or two bad cameras are left out of capture, not a fault) |
@@ -152,14 +152,21 @@ application/json`; strings are UTF-8 with `"`, `\` and control characters
 escaped. POST bodies are `application/x-www-form-urlencoded` (no JSON
 parser on the device), at most 512 bytes; a larger or malformed body gets
 `400` with `{"error":"..."}`. Errors that are the request's fault answer
-`400`, device failures `500`, both with an `error` text.
+`400`, device failures `500`, both with an `error` text. A setting that could
+not be saved answers `500` with `flash error`, and no restart follows.
+
+The captive DNS gives every name the device's address, so a web page left open
+on a joined phone could reach this API under its own name. Every call under
+`/api/`, and `/logs.txt`, therefore answers `403` unless the `Host` is
+`lunatrack.local` or `192.168.4.1` (any port) or absent. A `POST` with an
+`Origin` that is not `http://` and one of these two answers `403` as well.
 
 | Method and path | Request | Response |
 | --- | --- | --- |
 | `GET /` | | The page, `text/html`, `Content-Encoding: gzip`, when the `Host` is `lunatrack.local` or `192.168.4.1` (any port) or absent; otherwise the redirect below |
 | `GET /api/status` | | See below |
 | `GET /api/scan` | | `{"networks":[{"ssid","rssi","channel","band":"2.4"\|"5","auth":"open"\|"wep"\|"wpa"\|"wpa2"\|"wpa3"\|"other"}]}`, at most 24, strongest first; blocks for the scan |
-| `POST /api/wifi` | `ssid`, `password`, `band` (0 5 GHz, 1 2.4 GHz, 2 both), `keep_password` (1: keep the stored password, allowed only when `ssid` equals the stored SSID), optional `tx_power` (2 to 19 dBm; absent keeps the saved power; either way lowered to the limit of `band`, 18 dBm unless `band` is 2.4 GHz) | `{"ok":true}`, then the C5 saves and restarts into `BOOT` |
+| `POST /api/wifi` | `ssid`, `password`, `band` (0 5 GHz, 1 2.4 GHz, 2 both), `keep_password` (1: keep the stored password, allowed only when `ssid` equals the stored SSID), optional `tx_power` (2 to 19 dBm; absent keeps the saved power; either way lowered to the limit of `band`, 18 dBm unless `band` is 2.4 GHz) | `{"ok":true}` once saved, then the restart into `BOOT` |
 | `POST /api/wifi/test` | `ssid`, `password`, `keep_password` as above, optional `tx_power` (absent uses the saved power). The test allows both bands, and the radio goes back to its previous power when it ends | `{"ok":true}`, or `409` while a test runs |
 | `GET /api/wifi/test` | | `{"state":"idle"\|"running"\|"connected"\|"failed","reason":N,"address":"a.b.c.d","channel":N}` |
 | `POST /api/device` | `name` (1–32 bytes, printable ASCII; empty restores the default) | `{"ok":true,"name":"..."}` |
@@ -171,7 +178,7 @@ parser on the device), at most 512 bytes; a larger or malformed body gets
 | `GET /api/logs?cursor=N` | `cursor` from the previous `next`, absent for the oldest line kept | `{"next":N,"skipped":N,"lines":[{"seq","t":ms,"src":"C5"\|"AG32","level":0-3,"text"}]}`, at most 32 lines |
 | `POST /api/firmware` | Raw `application/octet-stream` body, the C5 `.bin` image (not form-encoded; exempt from the 512-byte form limit, streamed to the inactive OTA slot; no SHA-256 is sent because the access point is WPA2-protected) | `{"ok":true,"bytes":N}`; `400` (`image does not fit`, `invalid image`, `upload incomplete`), `409` (`upload running`, or `running firmware is on trial` while the running image has not passed its self-test: a restart rolls back, then the upload works), `500` (`flash error`). The new image boots after `POST /api/restart`, which first records the self-test baseline |
 | `POST /api/restart` | | `{"ok":true}`, then the restart into `BOOT` |
-| `POST /api/factory_reset` | `confirm=reset` | `{"ok":true}`, then the reset (the device key stays) and the restart |
+| `POST /api/factory_reset` | `confirm=reset` | The reset (the device key stays), then `{"ok":true}` and the restart |
 | any other path | | `302` to `http://lunatrack.local/` with a short HTML body (iOS ignores an empty redirect). This answers the connectivity probes of Android (`/generate_204`, `/gen_204`), Apple (`/hotspot-detect.html`, `/library/test/success.html`), Windows (`/connecttest.txt`, `/ncsi.txt`, `/redirect`) and Firefox (`/canonical.html`, `/success.txt`), so each opens its portal sheet. The connection is closed after a request with a body, since the body is left unread |
 
 `GET /api/status`:

@@ -124,8 +124,9 @@ public:
 
     WifiInfo info() const;
 
-    // Authentication failures since the last connection, for the supervisor's
-    // station failure rule.
+    // Authentication failures since the last address, for the supervisor's
+    // station failure rule. A router that restarts causes them too, not only a
+    // wrong password.
     std::uint32_t auth_failures() const;
 
     // Prints the link state on one line: address, channel, PHY mode, RSSI, the

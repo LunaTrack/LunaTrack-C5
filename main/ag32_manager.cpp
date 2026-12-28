@@ -9,6 +9,7 @@
 #include "bytes.hpp"
 #include "ag32_images.hpp"
 #include "control_server.hpp"
+#include "diag_log.hpp"
 #include "log_ring.hpp"
 
 namespace app {
@@ -418,8 +419,9 @@ void Ag32Manager::run() {
     if (!this->images_intact) ESP_LOGE(TAG, "embedded AG32 images are damaged, the AG32 will not be programmed");
 
     // The first bring-up resets the AG32, so its state is known whatever ran
-    // before this boot.
-    this->bring_up(true);
+    // before this boot. A PC that connected during it saw an AG32 that was not
+    // ready and could not send its settings, so it is told as for any restart.
+    if (this->bring_up(true)) this->announce_reboot();
 
     std::int64_t next_poll_us = esp_timer_get_time();
 
@@ -638,6 +640,16 @@ void Ag32Manager::execute(const Command& command) {
     std::uint8_t        detail = 0xFFU;
     bool                started = false;
 
+    const bool starts_capture = command.request_type == c5::PC_START_CAPTURE || command.request_type == c5::PC_RESTART_CAPTURE;
+
+    // The erase that CLEAR_LOGS and RECORD_NEXT_BOOT leave running stalls the C5
+    // for long enough to overrun the AG32 queues.
+    if (starts_capture && (c5::diag_log::flags() & c5::diag_log::FLAG_ERASING) != 0U) {
+        result = c5::CommandResult::nack(c5::REASON_INVALID_STATE, 0xFFU, "erasing the stored logs, try again");
+        if (this->server != nullptr) this->server->complete(token, result);
+        return;
+    }
+
     switch (command.request_type) {
     case 0U:
         result = c5::CommandResult::nack(command.reason,
@@ -709,7 +721,7 @@ void Ag32Manager::execute(const Command& command) {
         break;
     }
 
-    if (command.request_type == c5::PC_START_CAPTURE || command.request_type == c5::PC_RESTART_CAPTURE) {
+    if (starts_capture) {
         this->start_timeouts = started ? 0U : reason == c5::REASON_TIMEOUT ? this->start_timeouts + 1U : this->start_timeouts;
         if (this->start_timeouts >= START_TIMEOUTS_LIMIT) {
             ESP_LOGE(TAG, "START_CAPTURE unacknowledged %u times in a row", (unsigned) this->start_timeouts);
@@ -1442,7 +1454,10 @@ void Ag32Manager::save_profile(const std::uint8_t* entries,
         }
     }
 
-    this->store->save_capture(this->profile, saved);
+    if (!this->store->save_capture(this->profile, saved)) {
+        result = c5::CommandResult::nack(c5::REASON_FAILED, 0xFFU, "cannot write the flash");
+        return;
+    }
     ESP_LOGI(TAG, "capture profile saved: %u entries", (unsigned) saved);
 
     result = c5::CommandResult {};

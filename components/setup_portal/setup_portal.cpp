@@ -211,6 +211,11 @@ esp_err_t send_bad_request(httpd_req_t* request, const char* text) {
     return send_error(request, "400 Bad Request", text);
 }
 
+// A setting that did not reach the flash; the store logged the cause.
+esp_err_t send_flash_error(httpd_req_t* request) {
+    return send_error(request, "500 Internal Server Error", "flash error");
+}
+
 esp_err_t send_ok(httpd_req_t* request) {
     begin_response(request, nullptr, "application/json");
     httpd_resp_send(request, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
@@ -463,22 +468,39 @@ esp_err_t send_redirect(httpd_req_t* request) {
     return ESP_OK;
 }
 
-// True when the request names the setup page by SETUP_HOST or by the bare
-// address, with or without a port, or names nothing (HTTP/1.0). The address
-// stays served for clients whose own DNS bypasses the captive one.
+// True when host, with or without a port, is SETUP_HOST or the bare address.
+// The address stays served for clients whose own DNS bypasses the captive one.
+bool is_portal_name(const char* host) {
+    const std::size_t length = std::strcspn(host, ":");
+
+    auto names = [host, length](const char* name) { return length == std::strlen(name) && strncasecmp(host, name, length) == 0; };
+
+    return names(SETUP_HOST) || names(SETUP_ADDRESS);
+}
+
+// True when the request names the setup page, or names nothing (HTTP/1.0).
 bool is_portal_host(httpd_req_t* request) {
     char host[48];
 
     const esp_err_t found = httpd_req_get_hdr_value_str(request, "Host", host, sizeof host);
 
     if (found == ESP_ERR_NOT_FOUND) return true;
-    if (found != ESP_OK) return false;
+    return found == ESP_OK && is_portal_name(host);
+}
 
-    char* port = std::strchr(host, ':');
+// True when the request comes from the setup page itself, or from no page at
+// all: a browser names the page behind every POST in Origin.
+bool is_portal_origin(httpd_req_t* request) {
+    static constexpr char SCHEME[] = "http://";
 
-    if (port != nullptr) *port = '\0';
+    char origin[56];
 
-    return strcasecmp(host, SETUP_HOST) == 0 || std::strcmp(host, SETUP_ADDRESS) == 0;
+    const esp_err_t found = httpd_req_get_hdr_value_str(request, "Origin", origin, sizeof origin);
+
+    if (found == ESP_ERR_NOT_FOUND) return true;
+    if (found != ESP_OK || std::strncmp(origin, SCHEME, sizeof SCHEME - 1U) != 0) return false;
+
+    return is_portal_name(origin + sizeof SCHEME - 1U);
 }
 
 // "/" under any other name is a connectivity probe or a typed address. It is
@@ -661,14 +683,15 @@ esp_err_t handle_wifi_post(httpd_req_t* request) {
 
     if (!read_tx_power(body, device.wifi_tx_power_dbm)) return send_bad_request(request, "invalid transmit power");
 
-    portal.store->save_wifi(settings.ssid, settings.password);
-
     device.wifi_band = band;
 
     // The saved power may be above the limit of the band chosen now.
     device.wifi_tx_power_dbm = std::min(device.wifi_tx_power_dbm, tx_power_limit_dbm(band));
 
-    portal.store->save_device(device);
+    // Without a restart, so the page can show the error and save again.
+    if (!portal.store->save_wifi(settings.ssid, settings.password) || !portal.store->save_device(device)) {
+        return send_flash_error(request);
+    }
 
     ESP_LOGI(TAG, "Wi-Fi settings saved (SSID %s, band %u)", settings.ssid, (unsigned) band);
 
@@ -752,7 +775,7 @@ esp_err_t handle_device_post(httpd_req_t* request) {
         if (byte < 0x20U || byte > 0x7EU) return send_bad_request(request, "invalid name");
     }
 
-    portal.store->save_device(device);
+    if (!portal.store->save_device(device)) return send_flash_error(request);
 
     ESP_LOGI(TAG, "device name set to \"%s\"", effective_name(device));
 
@@ -799,8 +822,10 @@ esp_err_t handle_key_post(httpd_req_t* request) {
     Wiper wiper(key, sizeof key);
 
     device_key::generate(key);
-    portal.store->save_device_key(key);
-    portal.store->save_sessions(nullptr, 0U);
+
+    // The sessions first: a new key must never leave an old session valid. If
+    // the key then fails, the old one stays and the PCs pair with it again.
+    if (!portal.store->save_sessions(nullptr, 0U) || !portal.store->save_device_key(key)) return send_flash_error(request);
 
     ESP_LOGI(TAG, "device key regenerated, every session revoked");
 
@@ -857,7 +882,8 @@ esp_err_t handle_sessions_remove_post(httpd_req_t* request) {
     std::size_t length = 0U;
 
     if (get_field(body, "all", all, sizeof all, length) == Field::OK && std::strcmp(all, "1") == 0) {
-        portal.store->save_sessions(nullptr, 0U);
+        if (!portal.store->save_sessions(nullptr, 0U)) return send_flash_error(request);
+
         ESP_LOGI(TAG, "every session removed");
         return send_ok(request);
     }
@@ -889,7 +915,8 @@ esp_err_t handle_sessions_remove_post(httpd_req_t* request) {
 
     // An unknown id is not an error, and needs no flash write.
     if (kept != count) {
-        portal.store->save_sessions(sessions, kept);
+        if (!portal.store->save_sessions(sessions, kept)) return send_flash_error(request);
+
         ESP_LOGI(TAG, "session removed, %u left", (unsigned) kept);
     }
 
@@ -902,7 +929,8 @@ esp_err_t handle_capture_reset_post(httpd_req_t* request) {
     if (!read_body(request, body)) return ESP_OK;
     if (!is_confirmed(body, "reset")) return send_bad_request(request, "confirmation required");
 
-    portal.store->erase_capture();
+    if (!portal.store->erase_capture()) return send_flash_error(request);
+
     ESP_LOGI(TAG, "saved capture settings erased");
 
     return send_ok(request);
@@ -1307,11 +1335,11 @@ esp_err_t handle_factory_reset_post(httpd_req_t* request) {
     if (!read_body(request, body)) return ESP_OK;
     if (!is_confirmed(body, "reset")) return send_bad_request(request, "confirmation required");
 
-    send_ok(request);
-
     ESP_LOGW(TAG, "factory reset on request");
 
-    portal.store->factory_reset();
+    if (!portal.store->factory_reset()) return send_flash_error(request);
+
+    send_ok(request);
     portal.backend->restart();
     return ESP_OK;
 }
@@ -1350,6 +1378,22 @@ const httpd_uri_t ROUTES[] = {
     { "/api/restart", HTTP_POST, handle_restart_post, nullptr },
     { "/api/factory_reset", HTTP_POST, handle_factory_reset_post, nullptr },
 };
+
+// Stands in front of every route but the page. The captive DNS gives any name
+// the device's address, so a web page opened on a joined phone could otherwise
+// reach the API under its own name and read the device key, or post a form to
+// it. The route is in user_ctx.
+esp_err_t handle_guarded(httpd_req_t* request) {
+    if (is_portal_host(request) && (request->method == HTTP_GET || is_portal_origin(request))) {
+        return ((const httpd_uri_t*) request->user_ctx)->handler(request);
+    }
+
+    ESP_LOGW(TAG, "refused %s, it came from another site", request->uri);
+    send_error(request, "403 Forbidden", "not from the setup page");
+
+    // An unread body would corrupt the next request.
+    return request->method == HTTP_GET ? ESP_OK : ESP_FAIL;
+}
 
 } // namespace
 
@@ -1403,7 +1447,15 @@ bool SetupPortal::start(ConfigStore& store, WifiLink& wifi, SetupBackend& backen
     }
 
     for (const httpd_uri_t& route : ROUTES) {
-        const esp_err_t registered = httpd_register_uri_handler(server, &route);
+        httpd_uri_t entry = route;
+
+        // The page redirects a request for another name itself.
+        if (route.handler != handle_page) {
+            entry.handler = handle_guarded;
+            entry.user_ctx = (void*) &route;
+        }
+
+        const esp_err_t registered = httpd_register_uri_handler(server, &entry);
 
         if (registered != ESP_OK) {
             ESP_LOGE(TAG, "route %s failed: %s", route.uri, esp_err_to_name(registered));

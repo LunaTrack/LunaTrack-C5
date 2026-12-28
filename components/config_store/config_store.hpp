@@ -97,6 +97,10 @@ constexpr std::size_t DEVICE_KEY_MAX_BYTES = 63U;
 // settings; the AG32 has none. Values are written only by explicit saves
 // (SAVE, a new session, a recorded fault), never by the volatile SET path, so
 // tuning does not wear the flash. Thread-safe: NVS serialises access itself.
+//
+// Every write returns false, with the cause logged, when the flash did not take
+// it. What was stored before may then still be there. A caller that answers a
+// person or a PC must pass the failure on.
 class ConfigStore {
 public:
     // Initialises the NVS partition, erasing it when its layout is from another
@@ -105,34 +109,34 @@ public:
 
     // The Wi-Fi station credentials, false when none are stored.
     bool load_wifi(char (&ssid)[WIFI_SSID_MAX_BYTES + 1U], char (&password)[WIFI_PASSWORD_MAX_BYTES + 1U]);
-    void save_wifi(const char* ssid, const char* password);
+    bool save_wifi(const char* ssid, const char* password);
 
     // The device key, false when none is stored.
     bool load_device_key(char (&key)[DEVICE_KEY_MAX_BYTES + 1U]);
-    void save_device_key(const char* key);
+    bool save_device_key(const char* key);
 
     // Factory defaults when nothing is stored or the stored layout is older.
     DeviceSettings load_device();
-    void           save_device(const DeviceSettings& settings);
+    bool           save_device(const DeviceSettings& settings);
 
     // Returns the number of sessions copied into sessions.
     std::size_t load_sessions(StoredSession (&sessions)[MAX_SESSIONS]);
-    void        save_sessions(const StoredSession* sessions, std::size_t count);
+    bool        save_sessions(const StoredSession* sessions, std::size_t count);
 
     // Returns the number of saved capture entries, 0 for the factory profile.
     std::size_t load_capture(CaptureEntry (&entries)[MAX_CAPTURE_ENTRIES]);
-    void        save_capture(const CaptureEntry* entries, std::size_t count);
-    void        erase_capture();
+    bool        save_capture(const CaptureEntry* entries, std::size_t count);
+    bool        erase_capture();
 
     FaultRecord load_fault();
-    void        save_fault(const FaultRecord& record);
+    bool        save_fault(const FaultRecord& record);
 
     UpdateRecord load_update();
-    void         save_update(const UpdateRecord& record);
+    bool         save_update(const UpdateRecord& record);
 
     // Erases the Wi-Fi credentials, sessions, settings, capture profile and
     // fault record. The device key stays.
-    void factory_reset();
+    bool factory_reset();
 
 private:
     std::uint32_t handle = 0U;

@@ -416,6 +416,12 @@ void AppBackend::update_begin(const std::uint8_t* body, std::size_t body_bytes, 
         return;
     }
 
+    // The image goes to the same flash, which the erase keeps busy.
+    if (image_bytes != 0U && (c5::diag_log::flags() & c5::diag_log::FLAG_ERASING) != 0U) {
+        result = c5::CommandResult::nack(c5::REASON_INVALID_STATE, 0xFFU, "erasing the stored logs, try again");
+        return;
+    }
+
     std::uint16_t      port = 0U;
     std::uint8_t       token[c5::UPDATE_TOKEN_BYTES] = {};
     const std::uint8_t reason = this->ota.begin(image_bytes, sha256, port, token);
@@ -728,7 +734,10 @@ void AppBackend::configure_save(const std::uint8_t* entries,
         }
     }
 
-    this->store->save_device(saved);
+    if (!this->store->save_device(saved)) {
+        result = c5::CommandResult::nack(c5::REASON_FAILED, 0xFFU, "cannot write the flash");
+        return;
+    }
     ESP_LOGI(TAG, "device settings saved");
 
     result = c5::CommandResult {};
