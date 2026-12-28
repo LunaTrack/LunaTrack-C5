@@ -71,6 +71,7 @@ constexpr std::uint32_t TICK_MS = 100U;
 constexpr std::uint32_t REPORT_TICKS = 100U;       // 10 s
 constexpr std::uint32_t WIFI_REPORT_TICKS = 300U;  // 30 s
 constexpr std::uint32_t SETUP_REPORT_TICKS = 300U; // 30 s
+constexpr std::uint32_t KEY_REPEAT_TICKS = 50U;    // 5 s
 
 // The periodic report: its lines, the longest one, and how often an unchanged
 // line is repeated anyway.
@@ -301,24 +302,30 @@ void wipe(char* secret, std::size_t bytes) {
     for (std::size_t index = 0U; index < bytes; index++) target[index] = 0;
 }
 
-// A board without a key gets one, saved and shown once on the USB console.
-// The radio is still off, so the bootloader's entropy source feeds the RNG
-// meanwhile. printf, not esp_log: the log ring would forward the key to a PC.
+// Shows the key on the USB console. printf, not esp_log: the log ring would
+// forward the key to a PC.
+void print_device_key(const char* key) {
+    std::printf("\n==== Device key (write it on the label; it is also the setup access point password) ====\n"
+                "%s\n"
+                "==========================================================================================\n\n",
+                key);
+    std::fflush(stdout);
+}
+
+// A board without a key gets one, saved and shown on the USB console. The
+// radio is still off, so the bootloader's entropy source feeds the RNG
+// meanwhile.
 void generate_device_key(char (&key)[c5::DEVICE_KEY_MAX_BYTES + 1U]) {
     bootloader_random_enable();
     c5::device_key::generate(key);
     bootloader_random_disable();
 
     if (store.save_device_key(key)) {
-        ESP_LOGW(TAG, "no device key: generated and saved a new one, printed once on the console");
+        ESP_LOGW(TAG, "no device key: generated and saved a new one, printed on the console");
     } else {
         ESP_LOGE(TAG, "no device key: the new one could not be saved and is valid only until the restart");
     }
-    std::printf("\n==== Device key (write it on the label; it is also the setup access point password) ====\n"
-                "%s\n"
-                "==========================================================================================\n\n",
-                key);
-    std::fflush(stdout);
+    print_device_key(key);
 }
 
 [[noreturn]] void failsafe(std::uint8_t code) {
@@ -414,6 +421,11 @@ SetupApp setup_app;
     std::uint32_t tick = 0U;
     c5::LedState  shown = self_testing.load() ? c5::LedState::TRIAL : c5::LedState::SETUP;
 
+    // A new board generates its key right after flashing, before anyone can
+    // open the console. So without Wi-Fi settings the key is shown again until
+    // somebody has joined with it.
+    bool show_key = !has_credentials;
+
     while (true) {
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(TICK_MS));
         tick++;
@@ -445,6 +457,9 @@ SetupApp setup_app;
             ESP_LOGW(TAG, "no station joined for 10 min after fault %u, trying normal operation again", (unsigned) code);
             esp_restart();
         }
+
+        if (wifi.access_point_stations() != 0U) show_key = false;
+        if (show_key && tick % KEY_REPEAT_TICKS == 0U) print_device_key(key);
 
         if (tick % SETUP_REPORT_TICKS == 0U) {
             ESP_LOGI(TAG,
