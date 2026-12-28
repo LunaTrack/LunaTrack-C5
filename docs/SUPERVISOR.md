@@ -73,7 +73,7 @@ Recoverable faults are handled in `RUN` without leaving it:
 | Wi-Fi disconnect | Reconnect in the background, with a pause of 5 s before each try once the access point has refused 2; the PC reconnects with `PROBE`. A router that restarts refuses stations for a while, so refusals after the first address are never a fault. |
 | AG32 capture `FAULT` | Send `RESTART_CAPTURE` if a PC is streaming, otherwise leave it latched until the next `START_CAPTURE`. |
 | Wi-Fi too slow, or stalled | Records wait for a free TX buffer for 10 ms at most and are dropped after that, so the AG32 queues do not overrun and capture goes on. |
-| AG32 stops answering, or reports a new `boot_id` | Reset it, `HELLO`, resend the profile; send `EVENT` `AG32_REBOOTED`; end an encrypted connection. |
+| AG32 stops answering, or reports a new `boot_id` | Reset it, `HELLO`, resend the profile; send `EVENT` `AG32_REBOOTED`; end an encrypted connection. The first bring-up of a boot sends the event too, for a PC that connected before it was done. |
 | PC lost | End the connection and resume discovery. |
 
 Unrecoverable faults record their code and enter `SETUP`. The codes are shared

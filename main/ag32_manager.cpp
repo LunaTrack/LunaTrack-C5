@@ -419,8 +419,9 @@ void Ag32Manager::run() {
     if (!this->images_intact) ESP_LOGE(TAG, "embedded AG32 images are damaged, the AG32 will not be programmed");
 
     // The first bring-up resets the AG32, so its state is known whatever ran
-    // before this boot.
-    this->bring_up(true);
+    // before this boot. A PC that connected during it saw an AG32 that was not
+    // ready and could not send its settings, so it is told as for any restart.
+    if (this->bring_up(true)) this->announce_reboot();
 
     std::int64_t next_poll_us = esp_timer_get_time();
 
