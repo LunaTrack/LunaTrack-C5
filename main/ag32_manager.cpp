@@ -9,6 +9,7 @@
 #include "bytes.hpp"
 #include "ag32_images.hpp"
 #include "control_server.hpp"
+#include "diag_log.hpp"
 #include "log_ring.hpp"
 
 namespace app {
@@ -638,6 +639,16 @@ void Ag32Manager::execute(const Command& command) {
     std::uint8_t        detail = 0xFFU;
     bool                started = false;
 
+    const bool starts_capture = command.request_type == c5::PC_START_CAPTURE || command.request_type == c5::PC_RESTART_CAPTURE;
+
+    // The erase that CLEAR_LOGS and RECORD_NEXT_BOOT leave running stalls the C5
+    // for long enough to overrun the AG32 queues.
+    if (starts_capture && (c5::diag_log::flags() & c5::diag_log::FLAG_ERASING) != 0U) {
+        result = c5::CommandResult::nack(c5::REASON_INVALID_STATE, 0xFFU, "erasing the stored logs, try again");
+        if (this->server != nullptr) this->server->complete(token, result);
+        return;
+    }
+
     switch (command.request_type) {
     case 0U:
         result = c5::CommandResult::nack(command.reason,
@@ -709,7 +720,7 @@ void Ag32Manager::execute(const Command& command) {
         break;
     }
 
-    if (command.request_type == c5::PC_START_CAPTURE || command.request_type == c5::PC_RESTART_CAPTURE) {
+    if (starts_capture) {
         this->start_timeouts = started ? 0U : reason == c5::REASON_TIMEOUT ? this->start_timeouts + 1U : this->start_timeouts;
         if (this->start_timeouts >= START_TIMEOUTS_LIMIT) {
             ESP_LOGE(TAG, "START_CAPTURE unacknowledged %u times in a row", (unsigned) this->start_timeouts);
