@@ -154,6 +154,12 @@ parser on the device), at most 512 bytes; a larger or malformed body gets
 `400` with `{"error":"..."}`. Errors that are the request's fault answer
 `400`, device failures `500`, both with an `error` text.
 
+The captive DNS gives every name the device's address, so a web page left open
+on a joined phone could reach this API under its own name. Every call under
+`/api/`, and `/logs.txt`, therefore answers `403` unless the `Host` is
+`lunatrack.local` or `192.168.4.1` (any port) or absent. A `POST` with an
+`Origin` that is not `http://` and one of these two answers `403` as well.
+
 | Method and path | Request | Response |
 | --- | --- | --- |
 | `GET /` | | The page, `text/html`, `Content-Encoding: gzip`, when the `Host` is `lunatrack.local` or `192.168.4.1` (any port) or absent; otherwise the redirect below |

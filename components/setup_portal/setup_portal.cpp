@@ -463,22 +463,39 @@ esp_err_t send_redirect(httpd_req_t* request) {
     return ESP_OK;
 }
 
-// True when the request names the setup page by SETUP_HOST or by the bare
-// address, with or without a port, or names nothing (HTTP/1.0). The address
-// stays served for clients whose own DNS bypasses the captive one.
+// True when host, with or without a port, is SETUP_HOST or the bare address.
+// The address stays served for clients whose own DNS bypasses the captive one.
+bool is_portal_name(const char* host) {
+    const std::size_t length = std::strcspn(host, ":");
+
+    auto names = [host, length](const char* name) { return length == std::strlen(name) && strncasecmp(host, name, length) == 0; };
+
+    return names(SETUP_HOST) || names(SETUP_ADDRESS);
+}
+
+// True when the request names the setup page, or names nothing (HTTP/1.0).
 bool is_portal_host(httpd_req_t* request) {
     char host[48];
 
     const esp_err_t found = httpd_req_get_hdr_value_str(request, "Host", host, sizeof host);
 
     if (found == ESP_ERR_NOT_FOUND) return true;
-    if (found != ESP_OK) return false;
+    return found == ESP_OK && is_portal_name(host);
+}
 
-    char* port = std::strchr(host, ':');
+// True when the request comes from the setup page itself, or from no page at
+// all: a browser names the page behind every POST in Origin.
+bool is_portal_origin(httpd_req_t* request) {
+    static constexpr char SCHEME[] = "http://";
 
-    if (port != nullptr) *port = '\0';
+    char origin[56];
 
-    return strcasecmp(host, SETUP_HOST) == 0 || std::strcmp(host, SETUP_ADDRESS) == 0;
+    const esp_err_t found = httpd_req_get_hdr_value_str(request, "Origin", origin, sizeof origin);
+
+    if (found == ESP_ERR_NOT_FOUND) return true;
+    if (found != ESP_OK || std::strncmp(origin, SCHEME, sizeof SCHEME - 1U) != 0) return false;
+
+    return is_portal_name(origin + sizeof SCHEME - 1U);
 }
 
 // "/" under any other name is a connectivity probe or a typed address. It is
@@ -1351,6 +1368,22 @@ const httpd_uri_t ROUTES[] = {
     { "/api/factory_reset", HTTP_POST, handle_factory_reset_post, nullptr },
 };
 
+// Stands in front of every route but the page. The captive DNS gives any name
+// the device's address, so a web page opened on a joined phone could otherwise
+// reach the API under its own name and read the device key, or post a form to
+// it. The route is in user_ctx.
+esp_err_t handle_guarded(httpd_req_t* request) {
+    if (is_portal_host(request) && (request->method == HTTP_GET || is_portal_origin(request))) {
+        return ((const httpd_uri_t*) request->user_ctx)->handler(request);
+    }
+
+    ESP_LOGW(TAG, "refused %s, it came from another site", request->uri);
+    send_error(request, "403 Forbidden", "not from the setup page");
+
+    // An unread body would corrupt the next request.
+    return request->method == HTTP_GET ? ESP_OK : ESP_FAIL;
+}
+
 } // namespace
 
 bool SetupPortal::start(ConfigStore& store, WifiLink& wifi, SetupBackend& backend, const char* default_name, const char* key) {
@@ -1403,7 +1436,15 @@ bool SetupPortal::start(ConfigStore& store, WifiLink& wifi, SetupBackend& backen
     }
 
     for (const httpd_uri_t& route : ROUTES) {
-        const esp_err_t registered = httpd_register_uri_handler(server, &route);
+        httpd_uri_t entry = route;
+
+        // The page redirects a request for another name itself.
+        if (route.handler != handle_page) {
+            entry.handler = handle_guarded;
+            entry.user_ctx = (void*) &route;
+        }
+
+        const esp_err_t registered = httpd_register_uri_handler(server, &entry);
 
         if (registered != ESP_OK) {
             ESP_LOGE(TAG, "route %s failed: %s", route.uri, esp_err_to_name(registered));
