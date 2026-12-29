@@ -294,10 +294,12 @@ void apply_c5_log_level(std::uint8_t level) {
 }
 
 void default_device_name(char (&name)[DEVICE_NAME_MAX_BYTES + 1U]) {
-    std::uint8_t mac[6] = {};
+    // The C5 has an 802.15.4 radio, so this call writes an 8 byte EUI-64, not a
+    // 6 byte MAC. Only the last two bytes differ between boards of one batch.
+    std::uint8_t device_id[8] = {};
 
-    esp_efuse_mac_get_default(mac);
-    std::snprintf(name, sizeof(name), "LunaTrack-%02X%02X", (unsigned) mac[4], (unsigned) mac[5]);
+    esp_efuse_mac_get_default(device_id);
+    std::snprintf(name, sizeof(name), "LunaTrack-%02X%02X", (unsigned) device_id[6], (unsigned) device_id[7]);
 }
 
 void AppBackend::start(c5::ConfigStore&          store,
@@ -1092,7 +1094,7 @@ std::size_t AppBackend::device_info(std::uint8_t* out, std::size_t capacity) {
 
     const HelloInfo hello = this->manager->hello();
 
-    // device_id: the base MAC and two zero bytes, as in DISCOVERY.
+    // device_id: the 8 byte factory EUI-64, as in DISCOVERY.
     std::memset(out, 0, 29U);
     esp_efuse_mac_get_default(out);
     write_le32(out + 8, (std::uint32_t) (esp_timer_get_time() / 1000000));

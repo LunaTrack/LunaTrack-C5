@@ -63,7 +63,8 @@ void send_discovery(netconn*         control,
 
     std::uint8_t* const body = datagram + CONTROL_HEADER_BYTES;
 
-    // device_id is the factory base MAC followed by two zero bytes.
+    // device_id is the factory EUI-64: on the C5 this call writes 8 bytes, the
+    // base MAC with the two MAC extension bytes in the middle.
     std::memset(body, 0, 8U);
     esp_efuse_mac_get_default(body);
     std::memcpy(body + 8, nonce, DISCOVERY_NONCE_BYTES);

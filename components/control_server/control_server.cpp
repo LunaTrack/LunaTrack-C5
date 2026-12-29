@@ -1754,7 +1754,7 @@ void ControlServer::start(ConfigStore& store, ControlBackend& backend, UdpForwar
     if (server.key_bytes != 0U) std::memcpy(server.key, key, server.key_bytes);
     if (server.key_bytes == 0U) ESP_LOGW(TAG, "no device key: every handshake is refused with BAD_PROOF");
 
-    // device_id is the factory base MAC followed by two zero bytes, as in DISCOVERY.
+    // device_id is the 8 byte factory EUI-64, as in DISCOVERY.
     esp_efuse_mac_get_default(server.device_id);
     server.session_count = store.load_sessions(server.sessions);
     if (server.session_count > MAX_SESSIONS) server.session_count = MAX_SESSIONS;

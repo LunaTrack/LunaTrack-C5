@@ -432,7 +432,7 @@ void append_boot_record() {
     length += put_string(record + length, identity);
     length += put_string(record + length, nullptr); // AG32 identity, not known yet
 
-    // device_id: the base MAC and two zero bytes, as in DISCOVERY.
+    // device_id: the 8 byte factory EUI-64, as in DISCOVERY.
     std::memset(record + length, 0, 8U);
     esp_efuse_mac_get_default(record + length);
     length += 8U;
