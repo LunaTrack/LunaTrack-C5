@@ -84,7 +84,7 @@ with `DEVICE_INFO`:
 | 1 | Crash loop | 3 boots in a row without 60 s of healthy `RUN` |
 | 2 | Wi-Fi station failure | No address 120 s after starting with stored credentials, or 5 authentication failures before the first address. A `WIFI_BAND` change at runtime is not a fault: without an address within 30 s the previous band comes back |
 | 3 | AG32 unreachable | No `HELLO` after 3 resets and after programming |
-| 4 | AG32 programming failed | SWD programming failed twice |
+| 4 | AG32 programming failed | SWD programming failed twice. On a new board: its AG32 was not prepared with a debugger yet (`docs/FIRMWARE_UPDATE.md` in the hdl repo, *Flash layout*) |
 | 5 | Camera fault | No camera ready after 3 AG32 resets (one or two bad cameras are left out of capture, not a fault) |
 | 6 | Capture fault loop | 5 AG32 capture faults within 60 s, or `START_CAPTURE` unacknowledged 3 times in a row. `QUEUE_OVERRUN` is not counted: it means the records did not leave in time, which setup mode cannot help |
 | 7 | No Wi-Fi credentials | Nothing stored |

@@ -29,6 +29,8 @@ idf.py build
 idf.py -p <port> flash monitor
 ```
 
+- **New board:** prepare its AG32 with a debugger first, as the [hardware repository](https://github.com/LunaTrack/LunaTrack-HDL#new-board-prepare-the-ag32-once) describes. Without that the C5 cannot program the AG32, and opens the setup page with fault 4.
+- **Blank C5:** it restarts all the time, so its USB port comes and goes. Hold the BOOT button (SW3) while you plug in the cable, flash, then plug it in again.
 - The build stops if `AG32_RELEASE_DIR` is not set or its images don't match their manifest.
 - On the first start the C5 programs the AG32. The status LED pulses purple meanwhile.
 - `sdkconfig` is generated. After a change in `sdkconfig.defaults`, delete it and build again.

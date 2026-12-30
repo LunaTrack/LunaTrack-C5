@@ -10,7 +10,7 @@ namespace app {
 // page: the build version (PROJECT_VER, the release number and git describe
 // --dirty, see CMakeLists.txt) and the first 8 hexadecimal digits of the app
 // ELF SHA-256 that ESP-IDF stores in every image, for example
-// "0.1.0+gd6d159b-dirty.3fa81c02". The hash names the exact binary, so two
+// "1.0.0+gd6d159b-dirty.3fa81c02". The hash names the exact binary, so two
 // builds of one modified tree differ, as the AG32 identity does. The C5 makes
 // no decision on it; OTA images are checked by their SHA-256.
 const char* firmware_identity();

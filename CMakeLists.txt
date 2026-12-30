@@ -7,8 +7,12 @@ cmake_minimum_required(VERSION 3.22)
 # firmware has it. esp_app_get_description() returns it; main/build_identity.cpp
 # appends the ELF hash for the reported identity. git runs when CMake
 # configures, so the -dirty flag can lag behind; the hash never does.
-set(FV2_RELEASE "0.1.0")
-execute_process(COMMAND git describe --always --dirty --abbrev=7
+#
+# --exclude=* leaves tags out: a commit after an annotated tag, such as
+# v1.0.0-1-g1a2b3c4, would not fit the 32-byte version field of DEVICE_INFO.
+# Keep it one argument, or the MSYS2 git expands the * to file names.
+set(FV2_RELEASE "1.0.0")
+execute_process(COMMAND git describe --always --dirty --abbrev=7 --exclude=*
                 WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}"
                 OUTPUT_VARIABLE FV2_COMMIT
                 OUTPUT_STRIP_TRAILING_WHITESPACE
